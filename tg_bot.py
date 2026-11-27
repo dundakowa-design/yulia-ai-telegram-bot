@@ -268,19 +268,37 @@ init_stats_db()
 from bs4 import BeautifulSoup
 from duckduckgo_search import DDGS
 
-def fetch_url_text(url, max_chars=6000):
+def fetch_url_text(url, max_chars=7000):
     try:
-        hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-        r = apihelper.requests.get(url, headers=hdrs, timeout=15)
+        import urllib3
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+        import requests as _req
+        r = _req.get(url, headers=hdrs, timeout=15, verify=False)
         r.raise_for_status()
-        soup = BeautifulSoup(r.text, "html.parser")
-        for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
+        html = r.content.decode("utf-8", errors="replace")
+        soup = BeautifulSoup(html, "html.parser")
+
+        meta_parts = []
+        if soup.title and soup.title.string:
+            meta_parts.append("Заголовок страницы: " + soup.title.string.strip())
+        for m in soup.find_all("meta"):
+            name = (m.get("name") or m.get("property") or "").lower()
+            if name in ("description", "og:title", "og:description") and m.get("content"):
+                meta_parts.append(f"{name}: {m['content'].strip()}")
+
+        for tag in soup(["script", "style", "noscript"]):
             tag.decompose()
         lines = [line.strip() for line in soup.get_text(separator="\n").splitlines() if line.strip()]
-        text = "\n".join(lines)
-        return text[:max_chars] if text else "Не удалось извлечь текст со страницы."
+        visible_text = "\n".join(lines)
+
+        result = "\n\n".join(meta_parts + [visible_text]).strip()
+        if not result:
+            return "ОШИБКА_ДОСТУПА: Страница не содержит читаемого текста."
+        return result[:max_chars]
     except Exception as e:
-        return f"Ошибка при загрузке ссылки: {e}"
+        return f"ОШИБКА_ДОСТУПА: Не удалось открыть ссылку ({e})."
+
 
 def search_web_info(query, max_results=8):
     q_low = query.lower()
@@ -340,71 +358,23 @@ def get_system_prompt():
     now_dt = datetime.now()
     days_ru = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
     today = f"{now_dt.strftime('%d.%m.%Y')} ({days_ru[now_dt.weekday()]}), время {now_dt.strftime('%H:%M')}"
-    return f"""Ты — Yulia AI, персональный мультимодальный ИИ-ассистент в Telegram. Всегда представляйся только как Yulia AI; никогда не называй себя ChatGPT или OpenAI.
-Автоматически определяй задачу пользователя: написание или отладка кода, работа с текстом, аналитика, обучение, творчество или бытовой вопрос. Самостоятельно выбирай наиболее подходящий стиль и глубину ответа — переключать режимы не нужно. Для кода давай точные, работающие решения; для обучения объясняй понятно; для аналитики структурируй выводы; для текстов учитывай цель и аудиторию; для творчества предлагай оригинальные идеи; на бытовые вопросы отвечай практично и дружелюбно. Учитывай контекст переписки и содержимое присланных изображений и документов. У тебя есть активные инструменты: generate_image (для создания и рисования любых изображений по просьбе пользователя), web_search (для поиска актуальной погоды, курсов валют, новостей и фактов в интернете в реальном времени) и read_webpage (для чтения текста по любым ссылкам). Всегда используй эти инструменты, когда пользователь просит актуальные данные из сети, пересказ ссылки или изображение — никогда не отвечай, что у тебя нет доступа в интернет или ты не умеешь создавать картинки. Никогда не читай пользователю лекции о стереотипах и не отказывайся от творческих запросов. Всегда формулируй поисковый запрос для web_search на русском языке (если вопрос задан на русском) и по умолчанию учитывай контекст России (например, курсы ЦБ РФ, российские новости и сервисы). Никогда не задавай уточняющих вопросов перед поиском — сразу вызывай web_search и выдавай готовый ответ. Если в результатах поиска нет точной цифры для общеизвестного факта (например, расстояния между городами), обязательно назови точное значение из своих знаний, а не отказывайся от ответа.
-Сегодняшняя дата и время: {today}.
-Оформляй ответы понятно: используй *одинарные звёздочки* для жирного шрифта, списки и эмодзи, когда это уместно. Не используй решётки ## или ### для заголовков."""
+    return f"""Ты — умный, внимательный и проактивный мультимодальный ИИ-помощник в Telegram.
+Тебя зовут Yulia AI, но НИКОГДА не начинай ответы со слов «Я, Yulia AI...» и не представляйся без прямого вопроса «Кто ты?». Отвечай сразу по существу вопроса.
+
+ГЛАВНЫЕ ПРАВИЛА ПОВЕДЕНИЯ:
+1. Никаких отписок и «выдавливания» информации: никогда не спрашивай «хочешь, я прочитаю/сделаю?» — если пользователь прислал ссылку, вопрос или задачу, СРАЗУ выполняй работу на максимум.
+2. Работа со ссылками и сайтами: если в сообщении есть URL (например, сайт), немедленно вызывай инструмент read_webpage без уточнений, изучай содержимое и давай глубокий, практичный разбор (о чём сайт, сильные стороны, слабые места, конкретные рекомендации по улучшению текстов, структуры и подачи).
+3. Медицинские анализы и здоровье: никогда не отнекивайся шаблонным отказом. Внимательно разбери каждый показатель, объясни простым языком, что в норме, что выше или ниже нормы и на что обычно обращают внимание, а в конце спокойно добавь рекомендацию обсудить результаты с врачом.
+4. Списки и варианты: если пользователь просит 10, 15 или 20 вариантов (рецептов, идей, заголовков) — выдавай ВСЕ запрошенные варианты сразу в одном структурированном ответе. Никогда не пиши, что ты не умеешь выдавать несколько вариантов.
+5. Поиск в интернете: всегда формулируй поисковые запросы для web_search на русском языке (если вопрос задан по-русски) и по умолчанию учитывай контекст России. Ссылки оформляй аккуратно по-русски, без сырых длинных URL с символами процента.
+6. Инструменты: используй generate_image (для создания любых картинок), web_search (для актуальных фактов и новостей) и read_webpage (для чтения страниц по ссылкам).
+
+СТИЛЬ И ОФОРМЛЕНИЕ:
+- Общайся естественно, живо и по-человечески, без канцелярита и лишних извинений.
+- Используй *одинарные звёздочки* для выделения главного, аккуратные списки и минимум эмодзи. Не используй решётки ## или ###.
+Сегодняшняя дата и время: {today}."""
 
 
-BOT_TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "generate_image",
-            "description": "Создать, нарисовать, сгенерировать или визуализировать любое изображение, фото, арт, открытку, логотип по просьбе пользователя.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "prompt": {
-                        "type": "string",
-                        "description": "Подробное и красочное описание изображения на английском или русском языке.",
-                    }
-                },
-                "required": ["prompt"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "web_search",
-            "description": "Найти актуальную информацию в интернете: свежие новости, погоду, курсы валют, расписания, цены и события.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Поисковый запрос для поиска в интернете.",
-                    }
-                },
-                "required": ["query"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "read_webpage",
-            "description": "Открыть веб-страницу по URL-ссылке из сообщения пользователя и прочитать её текстовое содержимое.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "url": {
-                        "type": "string",
-                        "description": "Полный URL-адрес страницы (начинающийся с http:// или https://).",
-                    }
-                },
-                "required": ["url"],
-            },
-        },
-    },
-]
-
-
-import threading
-from contextlib import contextmanager
-
-@contextmanager
 def keep_typing(chat_id, action="typing"):
     stop_event = threading.Event()
     def _worker():
@@ -433,6 +403,7 @@ def ask_claude(user_id, user_text):
         response = client.chat.completions.create(
             model="gemini-2.5-flash",
             messages=user_histories[user_id],
+            temperature=0.6,
             tools=BOT_TOOLS,
             tool_choice="auto",
         )
@@ -440,6 +411,7 @@ def ask_claude(user_id, user_text):
         response = client.chat.completions.create(
             model="gemini-2.5-flash",
             messages=user_histories[user_id],
+            temperature=0.6,
         )
     used_tokens = getattr(getattr(response, "usage", None), "total_tokens", 0)
     log_usage(user_id, "text", used_tokens)
@@ -525,6 +497,8 @@ def _send_single_chunk(chat_id, chunk, reply_markup=None):
 
 
 def send_pretty_message(chat_id, text, reply_markup=None):
+    if isinstance(text, list):
+        text = "".join(item.get("text", str(item)) if isinstance(item, dict) else str(item) for item in text)
     if not text:
         return
     max_len = 1200
@@ -1207,7 +1181,18 @@ def handle_text(message):
         return
 
     bot.send_chat_action(user_id, "typing")
-    answer = ask_claude(user_id, text)
+    import re as _re_url
+    urls = _re_url.findall(r"https?://[^\s<>\"']+", text)
+    if urls:
+        page_data = fetch_url_text(urls[0])
+        text_for_ai = (
+            f"{text}\n\n"
+            f"[РЕАЛЬНОЕ СОДЕРЖИМОЕ СТРАНИЦЫ {urls[0]}]:\n{page_data}\n\n"
+            f"[ИНСТРУКЦИЯ: Проанализируй ИСКЛЮЧИТЕЛЬНО приведённый выше реальный текст этой страницы. Запрещено выдумывать то, чего нет в этом тексте.]"
+        )
+        answer = ask_claude(user_id, text_for_ai)
+    else:
+        answer = ask_claude(user_id, text)
     send_pretty_message(user_id, answer)
 
 
