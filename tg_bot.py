@@ -104,6 +104,11 @@ def extract_image_prompt(text):
         ):
             return normalized_text[len(trigger) :].lstrip(" \t:,-—.!?\n")
 
+    import re as _re_img
+    if _re_img.search(r"\b(сделай|сделала|создай|создала|сгенерируй|нарисуй|покажи|пришли|хочу)\b.{0,35}\b(фото|фотографию|картинку|изображение|открытку|арт|рисунок)\b", folded_text):
+        cleaned = _re_img.sub(r"^.*?(?:сделай|сделала|создай|создала|сгенерируй|нарисуй|хочу)\s+(?:мне\s+)?(?:какое-нибудь\s+|какое-то\s+|красивое\s+|красивую\s+)?(?:фото|фотографию|картинку|изображение|открытку|рисунок)\s*[,:-]?\s*", "", normalized_text, flags=_re_img.IGNORECASE).strip()
+        return cleaned if len(cleaned) >= 4 else normalized_text
+
     return None
 
 
@@ -247,6 +252,16 @@ def init_stats_db():
             value TEXT
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS chat_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            role TEXT,
+            content TEXT,
+            created_at TEXT
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_history_user ON chat_history(user_id)")
     conn.commit()
     conn.close()
 
@@ -263,7 +278,118 @@ def log_usage(user_id, action_type, tokens_used=0, username=None, first_name=Non
     except Exception as e:
         logger.warning("Stats log error: %s", e)
 
+
 init_stats_db()
+
+class PersistentMessageList(list):
+    def __init__(self, user_id, initial_items=None):
+        super().__init__(initial_items or [])
+        self.user_id = user_id
+
+    def append(self, item):
+        super().append(item)
+        if isinstance(item, dict) and item.get("role") in ("user", "assistant"):
+            try:
+                conn = sqlite3.connect(STATS_DB)
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                content_str = item.get("content")
+                if not isinstance(content_str, str):
+                    content_str = json.dumps(content_str, ensure_ascii=False)
+                conn.execute(
+                    "INSERT INTO chat_history (user_id, role, content, created_at) VALUES (?, ?, ?, ?)",
+                    (self.user_id, item["role"], content_str, now_str),
+                )
+                conn.commit()
+                conn.close()
+            except Exception as e:
+                logger.warning("Chat history save error: %s", e)
+
+    def clear(self):
+        super().clear()
+        self._delete_from_db()
+
+    def _delete_from_db(self):
+        try:
+            conn = sqlite3.connect(STATS_DB)
+            conn.execute("DELETE FROM chat_history WHERE user_id = ?", (self.user_id,))
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            logger.warning("Chat history clear error: %s", e)
+
+
+class PersistentHistoryStore(dict):
+    MAX_MESSAGES = 30
+
+    def _load_user(self, user_id):
+        msgs = [{"role": "system", "content": get_system_prompt()}]
+        try:
+            conn = sqlite3.connect(STATS_DB)
+            rows = conn.execute(
+                "SELECT role, content FROM (SELECT id, role, content FROM chat_history WHERE user_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+                (user_id, self.MAX_MESSAGES),
+            ).fetchall()
+            conn.close()
+            for role, content in rows:
+                msgs.append({"role": role, "content": content})
+        except Exception as e:
+            logger.warning("Chat history load error: %s", e)
+        plist = PersistentMessageList(user_id, msgs)
+        super().__setitem__(user_id, plist)
+        return plist
+
+    def __contains__(self, user_id):
+        if super().__contains__(user_id):
+            return True
+        try:
+            conn = sqlite3.connect(STATS_DB)
+            row = conn.execute("SELECT 1 FROM chat_history WHERE user_id = ? LIMIT 1", (user_id,)).fetchone()
+            conn.close()
+            if row:
+                self._load_user(user_id)
+                return True
+        except Exception:
+            pass
+        return False
+
+    def __getitem__(self, user_id):
+        if not super().__contains__(user_id):
+            return self._load_user(user_id)
+        return super().__getitem__(user_id)
+
+    def __setitem__(self, user_id, value):
+        if isinstance(value, list) and len(value) <= 1:
+            try:
+                conn = sqlite3.connect(STATS_DB)
+                conn.execute("DELETE FROM chat_history WHERE user_id = ?", (user_id,))
+                conn.commit()
+                conn.close()
+            except Exception as e:
+                logger.warning("Chat history reset error: %s", e)
+        super().__setitem__(user_id, PersistentMessageList(user_id, value))
+
+    def pop(self, user_id, *args):
+        try:
+            conn = sqlite3.connect(STATS_DB)
+            conn.execute("DELETE FROM chat_history WHERE user_id = ?", (user_id,))
+            conn.commit()
+            conn.close()
+        except Exception:
+            pass
+        return super().pop(user_id, *args)
+
+    def __delitem__(self, user_id):
+        try:
+            conn = sqlite3.connect(STATS_DB)
+            conn.execute("DELETE FROM chat_history WHERE user_id = ?", (user_id,))
+            conn.commit()
+            conn.close()
+        except Exception:
+            pass
+        super().__delitem__(user_id)
+
+user_histories = PersistentHistoryStore()
+
 
 from bs4 import BeautifulSoup
 from duckduckgo_search import DDGS
@@ -372,6 +498,8 @@ def get_system_prompt():
 СТИЛЬ И ОФОРМЛЕНИЕ:
 - Общайся естественно, живо и по-человечески, без канцелярита и лишних извинений.
 - Используй *одинарные звёздочки* для выделения главного, аккуратные списки и минимум эмодзи. Не используй решётки ## или ###.
+7. Даты и погода: если пользователь спрашивает про «сегодня», «завтра», «послезавтра» или день недели — НИКОГДА не переспрашивай точную дату для подтверждения, сразу вычисляй её от текущей даты и отвечай по существу.
+8. Запрет на фейковые ответы о картинках: никогда не пиши текстом «Вот ваше фото» без вызова инструмента и не выдумывай «технические трудности с генерацией». Если просят картинку — вызывай generate_image.
 Сегодняшняя дата и время: {today}."""
 
 
@@ -623,7 +751,7 @@ def generate_and_send_image(user_id, prompt_text):
     try:
         # Генерируем изображение через GPT image 2.6 в BotHub
         img_response = client.images.generate(
-            model="seedream-5-0-flash", prompt=prompt_text, size="1024x1024", n=1
+            model="seedream-5-0-flash", prompt=(prompt_text + ", no text, no words, no letters, no watermark" if not any(w in prompt_text.lower() for w in ("надпись", "текст", "напиши", "с надписью", "цитат")) else prompt_text), size="1024x1024", n=1
         )
 
         image_data = img_response.data[0]
@@ -888,45 +1016,127 @@ def handle_voice(message):
     os.remove(reply_audio_filename)
 
 
-@bot.message_handler(content_types=["photo"])
-def handle_photo(message):
-    user_id = message.chat.id
-    user_caption = message.caption if message.caption else ""
-    if not message.photo:
-        send_pretty_message(user_id, "Не удалось получить фотографию. Попробуй отправить её ещё раз.")
-        return
+def _merge_images_side_by_side(images_bytes_list):
+    import io
+    pil_images = [Image.open(io.BytesIO(b)).convert("RGB") for b in images_bytes_list]
+    if len(pil_images) == 1:
+        buf = io.BytesIO()
+        pil_images[0].save(buf, format="JPEG", quality=92)
+        return buf.getvalue()
+    max_h = max(im.height for im in pil_images)
+    resized = []
+    for im in pil_images:
+        if im.height != max_h:
+            new_w = max(1, int(im.width * (max_h / im.height)))
+            im = im.resize((new_w, max_h), Image.LANCZOS)
+        resized.append(im)
+    gap = 12
+    total_w = sum(im.width for im in resized) + gap * (len(resized) - 1)
+    canvas = Image.new("RGB", (total_w, max_h), (255, 255, 255))
+    x_offset = 0
+    for im in resized:
+        canvas.paste(im, (x_offset, 0))
+        x_offset += im.width + gap
+    buf = io.BytesIO()
+    canvas.save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
 
-    input_filename = f"edit_in_{user_id}.jpg"
-    output_filename = f"edit_out_{user_id}.png"
 
-    # Проверяем, просит ли пользователь отредактировать картинку по ключевым словам
-    edit_triggers = ("измени", "замени", "убери", "удали", "отредактируй", "сделай", "преврати", "перерисуй", "добавь")
-    if user_caption.lower().strip().startswith(edit_triggers):
+def _process_photo_items(user_id, items_list):
+    user_caption = " ".join(cap for _, cap in items_list if cap).strip()
+    count = len(items_list)
+
+    edit_keywords = (
+        "измени", "изменить", "замени", "заменить", "поменяй", "поменять",
+        "убери", "убрать", "удали", "удалить", "отредактируй", "сделай",
+        "сделать", "преврати", "перерисуй", "добавь", "добавить",
+        "фон на фото", "в стиле", "объедини", "совмести", "помести", "перенеси"
+    )
+
+    # 1. Режим редактирования / объединения фото
+    if any(kw in user_caption.lower() for kw in edit_keywords):
+        input_filename = f"edit_in_{user_id}.jpg"
+        output_filename = f"edit_out_{user_id}.png"
         try:
             bot.send_chat_action(user_id, "upload_photo")
-            send_pretty_message(user_id, "🪄 *Обрабатываю фотографию…*")
+            status_msg = (
+                f"🪄 *Объединяю и редактирую {count} фото…*"
+                if count > 1
+                else "🪄 *Обрабатываю фотографию…*"
+            )
+            send_pretty_message(user_id, status_msg)
 
-            # get_file and the timed download both use the configured Workers proxy.
-            file_info = bot.get_file(message.photo[-1].file_id)
-            downloaded_file = download_telegram_file(file_info.file_path)
-            if not downloaded_file:
-                raise ValueError("Telegram returned an empty photo file")
+            raw_images = []
+            for fid, _ in items_list:
+                f_info = bot.get_file(fid)
+                f_bytes = download_telegram_file(f_info.file_path)
+                if f_bytes:
+                    raw_images.append(f_bytes)
 
-            with open(input_filename, "wb") as f:
-                f.write(downloaded_file)
+            if not raw_images:
+                raise ValueError("Telegram returned empty photo files")
 
-            # 2. Отправляем фото и задачу в модель GPT Image 2.6 для редактирования
+            cap_low = user_caption.lower()
+            style_transfer_words = (
+                "как на первом", "как на 1", "с первого фото", "с 1 фото",
+                "как на втором", "как на 2", "со второго фото", "со 2 фото",
+                "прическ", "причёск", "стрижк", "волос", "одежд", "образ",
+                "макияж", "цвет глаз", "в стиле первого", "в стиле второго"
+            )
+            is_style_transfer = len(raw_images) > 1 and any(w in cap_low for w in style_transfer_words)
+
+            if is_style_transfer:
+                # Если явно указано "на втором" / "на 2" — меняем второе фото по образцу первого
+                if any(w in cap_low for w in ("на втором", "на 2", "на 2-м")):
+                    ref_bytes = raw_images.__getitem__(0)
+                    target_bytes = raw_images.__getitem__(1)
+                else:
+                    target_bytes = raw_images.__getitem__(0)
+                    ref_bytes = raw_images.__getitem__(1)
+
+                # 1. Просим Gemini точно описать стиль/причёску/детали с фото-образца
+                ref_msg = build_vision_content(
+                    ref_bytes,
+                    f"Describe ONLY the specific visual attribute mentioned in this user request ({user_caption}) "
+                    f"from this reference photo in vivid, concrete detail in English (e.g. exact hairstyle, length, texture, hair color, or clothing). "
+                    f"Output 1-2 short descriptive sentences without mentioning the person's face."
+                )
+                ref_resp = client.chat.completions.create(
+                    model="gemini-2.5-flash",
+                    messages=[{"role": "user", "content": ref_msg}],
+                )
+                ref_description = ref_resp.choices[0].message.content.strip()
+
+                # 2. Отправляем в генерацию ТОЛЬКО целевое фото (без второго человека!)
+                with open(input_filename, "wb") as f:
+                    f.write(target_bytes)
+
+                edit_prompt = (
+                    f"Edit this single person portrait keeping their exact face, pose, and identity. "
+                    f"Apply this exact look from the reference description: {ref_description}. "
+                    f"Also follow any additional user instructions: {user_caption}"
+                )
+            else:
+                merged_bytes = _merge_images_side_by_side(raw_images)
+                with open(input_filename, "wb") as f:
+                    f.write(merged_bytes)
+
+                edit_prompt = user_caption
+                if len(raw_images) > 1:
+                    edit_prompt = (
+                        f"Combine the elements from the left and right halves into one seamless realistic photo "
+                        f"without borders or a white dividing line: {user_caption}"
+                    )
+
             with open(input_filename, "rb") as image_file:
                 edit_response = client.images.edit(
                     model="seedream-5-0-flash",
                     image=image_file,
-                    prompt=user_caption,
+                    prompt=edit_prompt,
                     size="1024x1024",
                 )
 
             image_data = edit_response.data[0]
-
-            # 3. Сохраняем готовое фото из ссылки или из base64
             if getattr(image_data, "url", None):
                 urllib.request.urlretrieve(image_data.url, output_filename)
             elif getattr(image_data, "b64_json", None):
@@ -945,7 +1155,6 @@ def handle_photo(message):
                 parse_mode="Markdown",
             )
             log_usage(user_id, "image_edit", 0)
-
         except Exception as e:
             logger.exception("Photo editing failed for user %s: %s", user_id, e)
             try:
@@ -965,15 +1174,27 @@ def handle_photo(message):
                     logger.exception("Could not remove temporary file %s", filename)
         return
 
-    # Обычный режим: если триггерных слов нет — просто анализируем картинку
+    # 2. Обычный режим: анализ одного или нескольких фото (задачи, текст, описание)
     try:
         bot.send_chat_action(user_id, "typing")
-        send_pretty_message(user_id, "🎨 *Обрабатываю фотографию…*")
+        status_msg = (
+            f"🎨 *Обрабатываю {count} фото…*"
+            if count > 1
+            else "🎨 *Обрабатываю фотографию…*"
+        )
+        send_pretty_message(user_id, status_msg)
 
-        file_info = bot.get_file(message.photo[-1].file_id)
-        downloaded_file = download_telegram_file(file_info.file_path)
-        if not downloaded_file:
-            raise ValueError("Telegram returned an empty photo file")
+        raw_images = []
+        for fid, _ in items_list:
+            f_info = bot.get_file(fid)
+            f_bytes = download_telegram_file(f_info.file_path)
+            if f_bytes:
+                raw_images.append(f_bytes)
+
+        if not raw_images:
+            raise ValueError("Telegram returned empty photo files")
+
+        merged_bytes = _merge_images_side_by_side(raw_images)
         analysis_prompt = (
             user_caption
             if user_caption
@@ -985,7 +1206,7 @@ def handle_photo(message):
                 {"role": "system", "content": get_system_prompt()}
             ]
 
-        image_message = build_vision_content(downloaded_file, analysis_prompt)
+        image_message = build_vision_content(merged_bytes, analysis_prompt)
 
         response = client.chat.completions.create(
             model=("gemini-2.5-pro" if "олимпиад" in analysis_prompt.lower() else "gemini-2.5-flash"),
@@ -999,7 +1220,7 @@ def handle_photo(message):
         log_usage(user_id, "image_vision", used_vis)
         answer = response.choices[0].message.content
         user_histories[user_id].append(
-            {"role": "user", "content": f"[Пользователь отправил фото: {analysis_prompt}]"}
+            {"role": "user", "content": f"[Пользователь отправил фото ({count} шт.): {analysis_prompt}]"}
         )
         user_histories[user_id].append({"role": "assistant", "content": answer})
         send_pretty_message(user_id, answer)
@@ -1013,6 +1234,47 @@ def handle_photo(message):
             )
         except Exception:
             logger.exception("Could not notify user %s about photo failure", user_id)
+
+
+@bot.message_handler(content_types=["photo"])
+def handle_photo(message):
+    user_id = message.chat.id
+    user_caption = message.caption if message.caption else ""
+    if not message.photo:
+        send_pretty_message(user_id, "Не удалось получить фотографию. Попробуй отправить её ещё раз.")
+        return
+
+    if not hasattr(handle_photo, "_media_group_buffer"):
+        import threading
+        handle_photo._media_group_buffer = {}
+        handle_photo._media_group_timers = {}
+        handle_photo._media_group_lock = threading.Lock()
+
+    mg_id = getattr(message, "media_group_id", None)
+    file_id = message.photo[-1].file_id
+
+    if not mg_id:
+        _process_photo_items(user_id, [(file_id, user_caption)])
+        return
+
+    import threading
+    with handle_photo._media_group_lock:
+        buf_list = handle_photo._media_group_buffer.setdefault(mg_id, [])
+        buf_list.append((file_id, user_caption))
+        old_timer = handle_photo._media_group_timers.get(mg_id)
+        if old_timer is not None:
+            old_timer.cancel()
+
+        def _flush_group(group_key=mg_id, target_uid=user_id):
+            with handle_photo._media_group_lock:
+                items = handle_photo._media_group_buffer.pop(group_key, [])
+                handle_photo._media_group_timers.pop(group_key, None)
+            if items:
+                _process_photo_items(target_uid, items)
+
+        timer = threading.Timer(1.5, _flush_group)
+        handle_photo._media_group_timers[mg_id] = timer
+        timer.start()
 
 
 # Новое: обработка PDF, Word (.docx) и текстовых (.txt) документов
