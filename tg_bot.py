@@ -818,7 +818,7 @@ def stats_command(message):
                 SUM(CASE WHEN action_type IN ('vision', 'image_vision') THEN 1 ELSE 0 END),
                 SUM(CASE WHEN action_type = 'text' THEN 1 ELSE 0 END)
             FROM usage_logs
-            WHERE user_id = ? AND action_type != 'visit'
+            WHERE user_id = ? AND action_type NOT IN ('visit', 'good_answer')
             """,
             (user_id,),
         )
@@ -856,7 +856,7 @@ def stats_command(message):
             SUM(CASE WHEN action_type IN ('vision', 'image_vision') THEN 1 ELSE 0 END),
             SUM(CASE WHEN action_type = 'text' THEN 1 ELSE 0 END)
         FROM usage_logs
-        WHERE action_type != 'visit'
+        WHERE action_type NOT IN ('visit', 'good_answer')
         """
     )
     uniq_users, total_reqs, total_tokens, img_cnt, vis_cnt, txt_cnt = cur.fetchone()
@@ -871,13 +871,15 @@ def stats_command(message):
             COALESCE(SUM(tokens_used), 0),
             SUM(CASE WHEN action_type IN ('image_gen', 'image_edit') THEN 1 ELSE 0 END)
         FROM usage_logs
-        WHERE action_type != 'visit'
+        WHERE action_type NOT IN ('visit', 'good_answer')
         GROUP BY user_id
         ORDER BY MAX(id) DESC
         LIMIT 8
         """
     )
     recent_users = cur.fetchall()
+    cur.execute("SELECT COUNT(*) FROM usage_logs WHERE action_type = 'good_answer'")
+    good_cnt = cur.fetchone().__getitem__(0) or 0
     conn.close()
 
     spent_total = (total_tokens or 0) * COST_PER_TOKEN + (img_cnt or 0) * COST_PER_IMAGE
@@ -896,6 +898,7 @@ def stats_command(message):
         f"  🎨 Генерация фото: *{img_cnt or 0}*",
         f"  👁 Разбор фото / скриншотов: *{vis_cnt or 0}*",
         f"  💬 Текст и поиск: *{txt_cnt or 0}*",
+        f"  👍 Удачных ответов: *{good_cnt}*",
         "",
         "✧ *Расход по пользователям:*",
     ]
@@ -1429,6 +1432,23 @@ def callback_settings(call):
             "Очистка отменена. История и настройки сохранены.",
             reply_markup=types.ReplyKeyboardRemove(),
         )
+    elif call.data == "good_answer":
+        uname = getattr(call.from_user, "username", None)
+        fname = getattr(call.from_user, "first_name", None)
+        log_usage(user_id, "good_answer", 0, uname, fname)
+        try:
+            bot.edit_message_reply_markup(
+                chat_id=user_id,
+                message_id=call.message.message_id,
+                reply_markup=build_answer_actions_kb(liked=True),
+            )
+        except Exception:
+            pass
+        bot.answer_callback_query(call.id, text="Спасибо! Сохранено в статистику 👍")
+        return
+    elif call.data == "good_answer_done":
+        bot.answer_callback_query(call.id, text="Этот ответ уже отмечен 👍")
+        return
     elif call.data in ("refine_short", "refine_detail", "refine_simple", "refine_alt"):
         refine_prompts = {
             "refine_short": "Сократи свой предыдущий ответ: оставь только самую суть и ключевые выводы без воды.",
@@ -1446,7 +1466,7 @@ def callback_settings(call):
     bot.answer_callback_query(call.id)
 
 
-def build_answer_actions_kb():
+def build_answer_actions_kb(liked=False):
     kb = types.InlineKeyboardMarkup(row_width=2)
     kb.add(
         types.InlineKeyboardButton(text="✂️ Короче", callback_data="refine_short"),
@@ -1454,6 +1474,12 @@ def build_answer_actions_kb():
         types.InlineKeyboardButton(text="💡 Проще", callback_data="refine_simple"),
         types.InlineKeyboardButton(text="🔄 Другой вариант", callback_data="refine_alt"),
     )
+    like_btn = (
+        types.InlineKeyboardButton(text="✅ Отмечено как удачный", callback_data="good_answer_done")
+        if liked
+        else types.InlineKeyboardButton(text="👍 Удачно", callback_data="good_answer")
+    )
+    kb.row(like_btn)
     return kb
 
 
