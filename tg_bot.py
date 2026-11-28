@@ -389,6 +389,7 @@ class PersistentHistoryStore(dict):
         super().__delitem__(user_id)
 
 user_histories = PersistentHistoryStore()
+last_user_photos = {}
 
 
 from bs4 import BeautifulSoup
@@ -657,6 +658,45 @@ def ask_claude(user_id, user_text):
         used_tokens_2 = getattr(getattr(second_resp, "usage", None), "total_tokens", 0)
         log_usage(user_id, "text", used_tokens_2)
         answer = second_resp.choices[0].message.content or answer
+
+    fake_img_phrases = (
+        "вот как это может выглядеть", "вот как может выглядеть",
+        "забыла прикрепить изображение", "сейчас прикреплю", "вот ваше фото", "вот твоё фото"
+    )
+    if any(p in (answer or "").lower() for p in fake_img_phrases):
+        if user_id in last_user_photos:
+            try:
+                bot.send_chat_action(user_id, "upload_photo")
+                in_f = f"followup_in_{user_id}.jpg"
+                out_f = f"followup_out_{user_id}.png"
+                with open(in_f, "wb") as f_in:
+                    f_in.write(last_user_photos[user_id])
+                with open(in_f, "rb") as img_f:
+                    ed_resp = client.images.edit(
+                        model="seedream-5-0-flash",
+                        image=img_f,
+                        prompt=f"Edit this exact room/photo according to the user's request and description: {user_text}. {answer[:350]}",
+                        size="1024x1024",
+                    )
+                ed_data = ed_resp.data.__getitem__(0)
+                if getattr(ed_data, "url", None):
+                    urllib.request.urlretrieve(ed_data.url, out_f)
+                elif getattr(ed_data, "b64_json", None):
+                    with open(out_f, "wb") as f_out:
+                        f_out.write(base64.b64decode(ed_data.b64_json))
+                with open(out_f, "rb") as out_p:
+                    p_buf = compress_image_bytes(out_p.read())
+                t_url = upload_to_temp_host(p_buf.getvalue())
+                bot.send_photo(user_id, t_url, caption="✨ *Визуализация по твоему фото*", parse_mode="Markdown")
+                log_usage(user_id, "image_edit", 0)
+            except Exception as _fe:
+                logger.warning("Follow-up photo edit failed: %s", _fe)
+            finally:
+                for _fn in (f"followup_in_{user_id}.jpg", f"followup_out_{user_id}.png"):
+                    if os.path.exists(_fn):
+                        os.remove(_fn)
+        else:
+            generate_and_send_image(user_id, f"{user_text}. {answer[:300]}")
 
     user_histories[user_id].append({"role": "assistant", "content": answer})
     return answer
@@ -1257,6 +1297,7 @@ def _process_photo_items(user_id, items_list):
             raise ValueError("Telegram returned empty photo files")
 
         merged_bytes = _merge_images_side_by_side(raw_images)
+        last_user_photos[user_id] = merged_bytes
         analysis_prompt = (
             user_caption
             if user_caption
@@ -1285,7 +1326,46 @@ def _process_photo_items(user_id, items_list):
             {"role": "user", "content": f"[Пользователь отправил фото ({count} шт.): {analysis_prompt}]"}
         )
         user_histories[user_id].append({"role": "assistant", "content": answer})
-        send_pretty_message(user_id, answer)
+        send_pretty_message(user_id, answer, reply_markup=build_answer_actions_kb())
+
+        cap_low_vis = (user_caption or "").lower()
+        want_visual = any(w in cap_low_vis for w in ("прикрепи фото", "покажи", "нарисуй", "визуализ", "сделай фото", "как будет выглядеть"))
+        if want_visual:
+            try:
+                bot.send_chat_action(user_id, "upload_photo")
+                send_pretty_message(user_id, "🪄 *Визуализирую вариант на твоём фото…*")
+                in_f = f"vis_edit_in_{user_id}.jpg"
+                out_f = f"vis_edit_out_{user_id}.png"
+                with open(in_f, "wb") as f_in:
+                    f_in.write(merged_bytes)
+                vis_prompt = (
+                    f"Keep this exact room/scene from the photo, but realistically add the visual changes described by the user: {user_caption}. "
+                    f"Main idea to visualize: {answer[:400]}"
+                )
+                with open(in_f, "rb") as img_f:
+                    ed_resp = client.images.edit(
+                        model="seedream-5-0-flash",
+                        image=img_f,
+                        prompt=vis_prompt,
+                        size="1024x1024",
+                    )
+                ed_data = ed_resp.data.__getitem__(0)
+                if getattr(ed_data, "url", None):
+                    urllib.request.urlretrieve(ed_data.url, out_f)
+                elif getattr(ed_data, "b64_json", None):
+                    with open(out_f, "wb") as f_out:
+                        f_out.write(base64.b64decode(ed_data.b64_json))
+                with open(out_f, "rb") as out_p:
+                    p_buf = compress_image_bytes(out_p.read())
+                t_url = upload_to_temp_host(p_buf.getvalue())
+                bot.send_photo(user_id, t_url, caption="✨ *Пример визуализации на твоём фото*", parse_mode="Markdown")
+                log_usage(user_id, "image_edit", 0)
+            except Exception as _ve:
+                logger.warning("Visual follow-up edit failed: %s", _ve)
+            finally:
+                for _fn in (f"vis_edit_in_{user_id}.jpg", f"vis_edit_out_{user_id}.png"):
+                    if os.path.exists(_fn):
+                        os.remove(_fn)
     except Exception as e:
         logger.exception("Photo analysis failed for user %s: %s", user_id, e)
         try:
