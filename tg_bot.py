@@ -634,6 +634,9 @@ def send_pretty_message(chat_id, text, reply_markup=None):
         text = "".join(item.get("text", str(item)) if isinstance(item, dict) else str(item) for item in text)
     if not text:
         return
+    import re as _re_md
+    text = _re_md.sub(r"\*\*(.+?)\*\*", r"*\1*", text)
+    text = _re_md.sub(r"(?m)^#{1,6}\s+(.+)$", r"*\1*", text)
     max_len = 1200
     if len(text) <= max_len:
         _send_single_chunk(chat_id, text, reply_markup=reply_markup)
@@ -1406,7 +1409,7 @@ def handle_soft_menu_callbacks(call):
 
 
 @bot.callback_query_handler(
-    func=lambda call: call.data.startswith("settings_")
+    func=lambda call: call.data.startswith(("settings_", "refine_", "good_answer"))
     or call.data in {"confirm_clear", "cancel_clear"}
 )
 def callback_settings(call):
