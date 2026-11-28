@@ -1,3 +1,4 @@
+import threading
 from stats_card import build_stats_card
 import socket
 socket.setdefaulttimeout(12)
@@ -1099,7 +1100,12 @@ def _start_reminder_worker():
                 ).fetchall()
                 for rid, uid, rtext in rows:
                     try:
-                        send_pretty_message(uid, f"⏰ *Напоминание:* {rtext}")
+                        bot.send_message(
+                            uid,
+                            f"🔔⏰ *НАПОМИНАНИЕ:*\n\n*{rtext}*",
+                            parse_mode="Markdown",
+                            disable_notification=False,
+                        )
                     except Exception as _se:
                         logger.warning("Failed to send reminder %s: %s", rid, _se)
                     conn.execute("UPDATE reminders SET sent = 1 WHERE id = ?", (rid,))
