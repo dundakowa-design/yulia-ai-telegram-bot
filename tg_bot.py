@@ -755,10 +755,19 @@ def download_telegram_file(file_path):
     file_url = apihelper.FILE_URL.format(bot.token, file_path)
     chunks = []
     offset = 0
-    step = 15360
+    step = 65536
     while True:
         hdrs = {"Range": f"bytes={offset}-{offset + step - 1}"}
-        r = apihelper.requests.get(file_url, headers=hdrs, proxies=apihelper.proxy, timeout=(20, 60))
+        r = None
+        for attempt in range(3):
+            try:
+                r = apihelper.requests.get(file_url, headers=hdrs, proxies=apihelper.proxy, timeout=(15, 30))
+                break
+            except Exception as req_err:
+                if attempt == 2:
+                    raise req_err
+                import time as _t_dl
+                _t_dl.sleep(1.2)
         if r.status_code not in (200, 206):
             if offset == 0:
                 raise RuntimeError(f"Download failed with status {r.status_code}")
