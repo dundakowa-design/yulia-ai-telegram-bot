@@ -262,6 +262,7 @@ def init_stats_db():
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_history_user ON chat_history(user_id)")
+    conn.execute("CREATE TABLE IF NOT EXISTS reminders (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, remind_at TEXT, text TEXT, sent INTEGER DEFAULT 0)")
     conn.commit()
     conn.close()
 
@@ -1085,6 +1086,125 @@ def start_message(message):
     show_welcome(message)
 
 
+def _start_reminder_worker():
+    def _loop():
+        import time as _t_rem
+        while True:
+            try:
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                conn = sqlite3.connect(STATS_DB)
+                rows = conn.execute(
+                    "SELECT id, user_id, text FROM reminders WHERE sent = 0 AND remind_at <= ?",
+                    (now_str,),
+                ).fetchall()
+                for rid, uid, rtext in rows:
+                    try:
+                        send_pretty_message(uid, f"⏰ *Напоминание:* {rtext}")
+                    except Exception as _se:
+                        logger.warning("Failed to send reminder %s: %s", rid, _se)
+                    conn.execute("UPDATE reminders SET sent = 1 WHERE id = ?", (rid,))
+                if rows:
+                    conn.commit()
+                conn.close()
+            except Exception as _re_loop:
+                logger.warning("Reminder worker error: %s", _re_loop)
+            _t_rem.sleep(10)
+
+    t = threading.Thread(target=_loop, daemon=True)
+    t.start()
+
+
+_start_reminder_worker()
+
+
+def _try_handle_reminder(user_id, text):
+    low = (text or "").strip().lower()
+    if not any(low.startswith(p) or f" {p}" in low for p in ("напомни", "напомнить", "поставь напоминание", "создай напоминание")):
+        return None
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    parse_prompt = (
+        f"Текущее время сервера (Москва): {now_str}.\n"
+        f"Пользователь просит поставить напоминание: '{text}'\n"
+        f"Верни СТРОГО JSON без markdown-обёрток вида: "
+        f'{{"remind_at": "YYYY-MM-DD HH:MM:SS", "task": "текст напоминания"}}.\n'
+        f"Если время не указано вообще, поставь через 1 час от текущего времени."
+    )
+    try:
+        resp = client.chat.completions.create(
+            model="gemini-2.5-flash",
+            messages=[{"role": "user", "content": parse_prompt}],
+            temperature=0.0,
+        )
+        raw = (resp.choices.__getitem__(0).message.content or "").strip()
+        raw = raw.replace("```json", "").replace("```", "").strip()
+        import json as _json_rem
+        data = _json_rem.loads(raw)
+        remind_at = data.get("remind_at")
+        task_text = (data.get("task") or text).strip()
+        dt_obj = datetime.strptime(remind_at, "%Y-%m-%d %H:%M:%S")
+        conn = sqlite3.connect(STATS_DB)
+        conn.execute(
+            "INSERT INTO reminders (user_id, remind_at, text, sent) VALUES (?, ?, ?, 0)",
+            (user_id, remind_at, task_text),
+        )
+        conn.commit()
+        conn.close()
+        pretty_time = dt_obj.strftime("%d.%m.%Y в %H:%M")
+        return f"⏰ *Готово!* Напомню *{pretty_time}*: _{task_text}_"
+    except Exception as _rem_err:
+        logger.warning("Reminder parse error: %s", _rem_err)
+        return None
+
+
+def _try_handle_last_photo_edit(user_id, text):
+    if user_id not in last_user_photos:
+        return False
+    low = (text or "").strip().lower()
+    edit_words = (
+        "измени", "изменить", "замени", "заменить", "поменяй", "поменять",
+        "убери", "убрать", "удали", "удалить", "отредактируй", "сделай",
+        "сделать", "преврати", "перерисуй", "добавь", "добавить",
+        "фон на фото", "в стиле", "перекрась", "приклей", "на этом фото", "на последнем фото"
+    )
+    if not any(w in low for w in edit_words):
+        return False
+    in_f = f"voice_edit_in_{user_id}.jpg"
+    out_f = f"voice_edit_out_{user_id}.png"
+    try:
+        bot.send_chat_action(user_id, "upload_photo")
+        send_pretty_message(user_id, "🪄 *Редактирую твоё последнее фото…*")
+        with open(in_f, "wb") as f_in:
+            f_in.write(last_user_photos[user_id])
+        with open(in_f, "rb") as img_f:
+            ed_resp = client.images.edit(
+                model="seedream-5-0-flash",
+                image=img_f,
+                prompt=text,
+                size="1024x1024",
+            )
+        ed_data = ed_resp.data.__getitem__(0)
+        if getattr(ed_data, "url", None):
+            urllib.request.urlretrieve(ed_data.url, out_f)
+        elif getattr(ed_data, "b64_json", None):
+            with open(out_f, "wb") as f_out:
+                f_out.write(base64.b64decode(ed_data.b64_json))
+        else:
+            raise ValueError("Empty image edit response")
+        with open(out_f, "rb") as out_p:
+            p_buf = compress_image_bytes(out_p.read())
+        t_url = upload_to_temp_host(p_buf.getvalue())
+        bot.send_photo(user_id, t_url, caption=f"✨ Готово! Задача: _{text}_", parse_mode="Markdown")
+        log_usage(user_id, "image_edit", 0)
+        return True
+    except Exception as _ve:
+        logger.warning("Last photo edit failed: %s", _ve)
+        return False
+    finally:
+        for _fn in (in_f, out_f):
+            if os.path.exists(_fn):
+                os.remove(_fn)
+
+
 @bot.message_handler(content_types=["voice"])
 def handle_voice(message):
     user_id = message.chat.id
@@ -1103,14 +1223,31 @@ def handle_voice(message):
             model="whisper-1", file=audio_file
         )
 
-    recognized_text = transcript.text
+    recognized_text = (transcript.text or "").strip()
     send_pretty_message(user_id, f"🎤 *Ты сказала:* _{recognized_text}_")
-    os.remove(voice_filename)
+    if os.path.exists(voice_filename):
+        os.remove(voice_filename)
+
+    if not recognized_text:
+        return
+
+    rem_reply = _try_handle_reminder(user_id, recognized_text)
+    if rem_reply:
+        send_pretty_message(user_id, rem_reply)
+        return
+
+    if _try_handle_last_photo_edit(user_id, recognized_text):
+        return
+
+    img_prompt = extract_image_prompt(recognized_text)
+    if img_prompt:
+        generate_and_send_image(user_id, img_prompt)
+        return
 
     answer = ask_claude(user_id, recognized_text)
     if not answer:
         return
-    send_pretty_message(user_id, answer)
+    send_pretty_message(user_id, answer, reply_markup=build_answer_actions_kb())
 
     bot.send_chat_action(user_id, "record_voice")
     reply_audio_filename = f"reply_{user_id}.ogg"
@@ -1124,7 +1261,8 @@ def handle_voice(message):
     with open(reply_audio_filename, "rb") as voice_reply:
         bot.send_voice(user_id, voice_reply)
 
-    os.remove(reply_audio_filename)
+    if os.path.exists(reply_audio_filename):
+        os.remove(reply_audio_filename)
 
 
 def _merge_images_side_by_side(images_bytes_list):
@@ -1633,6 +1771,14 @@ def handle_text(message):
     user_id = message.chat.id
     text = (message.text or "").strip()
     if not text:
+        return
+
+    rem_reply = _try_handle_reminder(user_id, text)
+    if rem_reply:
+        send_pretty_message(user_id, rem_reply)
+        return
+
+    if _try_handle_last_photo_edit(user_id, text):
         return
 
     img_prompt = extract_image_prompt(text)
