@@ -468,8 +468,11 @@ def search_web_info(query, max_results=8):
         except Exception:
             pass
     try:
+        search_q = (query or "").strip()
+        if search_q and not any(y in search_q for y in ("2024", "2025", "2026", "2027")):
+            search_q = f"{search_q} {datetime.now().year}"
         with DDGS(proxy="socks5h://127.0.0.1:1080", timeout=15) as ddgs:
-            results = list(ddgs.text(query, region="ru-ru", max_results=7))
+            results = list(ddgs.text(search_q, region="ru-ru", max_results=7))
         if not results:
             return "По запросу ничего не найдено."
         formatted = []
