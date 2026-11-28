@@ -473,8 +473,14 @@ def search_web_info(query, max_results=8):
             search_q = f"{search_q} {datetime.now().year}"
         with DDGS(proxy="socks5h://127.0.0.1:1080", timeout=15) as ddgs:
             results = list(ddgs.text(search_q, region="ru-ru", max_results=7))
+            if not results:
+                # Убираем стоп-слова (взлом, торрент, кряк и т.д.), из-за которых поисковики режут выдачу
+                import re as _re_q
+                safe_q = _re_q.sub(r"(?i)\b(взлом\w*|взлома\w*|кряк\w*|торрент\w*|пират\w*|crack\w*)\b", "", search_q).strip()
+                if safe_q and safe_q != search_q:
+                    results = list(ddgs.text(safe_q, region="ru-ru", max_results=7))
         if not results:
-            return "По запросу ничего не найдено."
+            return "По запросу ничего не найдено. ВНИМАНИЕ: запрещено отвечать устаревшими данными до 2025 года, честно сообщи пользователю, что свежих данных в поиске не найдено."
         formatted = []
         for idx, item in enumerate(results, 1):
             formatted.append(f"{idx}. {item.get('title', '')}\n{item.get('body', '')}\nИсточник: {item.get('href', '')}")
