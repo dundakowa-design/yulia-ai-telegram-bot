@@ -392,7 +392,7 @@ user_histories = PersistentHistoryStore()
 
 
 from bs4 import BeautifulSoup
-from duckduckgo_search import DDGS
+from ddgs import DDGS
 
 def fetch_url_text(url, max_chars=7000):
     try:
@@ -469,7 +469,7 @@ def search_web_info(query, max_results=8):
             pass
     try:
         with DDGS(proxy="socks5h://127.0.0.1:1080", timeout=15) as ddgs:
-            results = list(ddgs.text(query, region="wt-wt", max_results=max_results))
+            results = list(ddgs.text(query, region="ru-ru", max_results=7))
         if not results:
             return "По запросу ничего не найдено."
         formatted = []
@@ -620,12 +620,24 @@ def ask_claude(user_id, user_text):
 
     if needs_search and not user_text.startswith("Сократи свой предыдущий ответ") and not user_text.startswith("Раскрой свой предыдущий ответ") and not user_text.startswith("Объясни свой предыдущий ответ") and not user_text.startswith("Предложи другой"):
         bot.send_chat_action(user_id, "typing")
-        web_data = search_web_info(user_text)
+        try:
+            q_gen = client.chat.completions.create(
+                model="gemini-2.5-flash",
+                messages=[{
+                    "role": "user",
+                    "content": f"Преврати этот вопрос в 1 короткий, точный поисковый запрос для Google/DuckDuckGo (3-6 ключевых слов, без кавычек и пояснений): {user_text}"
+                }],
+                temperature=0.1,
+            )
+            clean_query = (q_gen.choices.__getitem__(0).message.content or user_text).strip().strip('"')
+        except Exception:
+            clean_query = user_text
+        web_data = search_web_info(clean_query)
         search_prompt = (
             f"Вопрос пользователя: {user_text}\n\n"
             f"[АКТУАЛЬНЫЕ ДАННЫЕ ИЗ ПОИСКА В ИНТЕРНЕТЕ]:\n{web_data}\n\n"
-            f"[ИНСТРУКЦИЯ: Ответь на вопрос пользователя, опираясь на свежие факты из поиска выше и текущую дату. "
-            f"Не пиши слова 'подожди', 'воспользуюсь поиском' или 'web_search' — сразу дай готовый точный ответ.]"
+            f"[ИНСТРУКЦИЯ: Ответь на вопрос пользователя естественно и по существу, опираясь на найденные факты и текущую дату. "
+            f"Никогда не пиши фразы 'предоставленные результаты поиска', 'подожди', 'воспользуюсь поиском' или 'web_search'.]"
         )
         temp_messages = list(user_histories[user_id][:-1]) + [{"role": "user", "content": search_prompt}]
         second_resp = client.chat.completions.create(
