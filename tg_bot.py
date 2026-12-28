@@ -1,16 +1,25 @@
 import threading
 from stats_card import build_stats_card
 import socket
+
 socket.setdefaulttimeout(12)
 import io
 from PIL import Image
 import socket
+
 _orig_getaddrinfo = socket.getaddrinfo
+
+
 def _ipv4_getaddrinfo(*args, **kwargs):
     return [r for r in _orig_getaddrinfo(*args, **kwargs) if r[0] == socket.AF_INET]
+
+
 socket.getaddrinfo = _ipv4_getaddrinfo
 import urllib3.util.connection as urllib3_cn
+
 _orig_create_conn = urllib3_cn.create_connection
+
+
 def _mss_create_connection(address, *args, **kwargs):
     sock = _orig_create_conn(address, *args, **kwargs)
     try:
@@ -18,8 +27,9 @@ def _mss_create_connection(address, *args, **kwargs):
     except Exception:
         pass
     return sock
-urllib3_cn.create_connection = _mss_create_connection
 
+
+urllib3_cn.create_connection = _mss_create_connection
 
 
 import os
@@ -40,7 +50,10 @@ apihelper.API_URL = "https://api.telegram.org/bot{0}/{1}"
 # TeleBot formats file downloads through FILE_URL using the same bot token and
 # file_path returned by get_file (e.g. /file/bot<TOKEN>/<file_path>).
 apihelper.FILE_URL = "https://api.telegram.org/file/bot{0}/{1}"
-apihelper.proxy = {"https": "socks5h://127.0.0.1:1080", "http": "socks5h://127.0.0.1:1080"}
+apihelper.proxy = {
+    "https": "socks5h://127.0.0.1:1080",
+    "http": "socks5h://127.0.0.1:1080",
+}
 apihelper.CONNECT_TIMEOUT = 90
 apihelper.READ_TIMEOUT = 60
 
@@ -57,6 +70,154 @@ client = OpenAI(
     base_url="https://openai.bothub.chat/v1",
     timeout=90.0,
 )
+import json
+import time
+
+ADMIN_ID = 826172970
+STATS_DB = "bot_stats.db"
+
+DEFAULT_TEXT_MODEL = os.getenv("TEXT_MODEL", "gemini-3.1-flash-lite")
+DEFAULT_VISION_MODEL = os.getenv("VISION_MODEL", "gemini-3-flash-preview")
+DEFAULT_BACKUP_MODEL = os.getenv("BACKUP_MODEL", "gemini-3.8-flash")
+DEFAULT_PRO_MODEL = os.getenv("PRO_MODEL", "gemini-3.1-pro-preview")
+
+_last_alert_ts = {}
+
+
+def notify_admin_error(key, text, cooldown=600):
+    now = time.time()
+    if now - _last_alert_ts.get(key, 0) < cooldown:
+        return
+    _last_alert_ts[key] = now
+    try:
+        bot.send_message(ADMIN_ID, f"⚠️ *Yulia AI:*\n{text}", parse_mode="Markdown")
+    except Exception as e:
+        logger.warning("Failed to notify admin: %s", e)
+
+
+def get_active_models():
+    text_m, vision_m, backup_m, pro_m = (
+        DEFAULT_TEXT_MODEL,
+        DEFAULT_VISION_MODEL,
+        DEFAULT_BACKUP_MODEL,
+        DEFAULT_PRO_MODEL,
+    )
+    try:
+        conn = sqlite3.connect(STATS_DB)
+        rows = dict(
+            conn.execute(
+                "SELECT key, value FROM bot_settings WHERE key IN ('text_model', 'vision_model', 'backup_model', 'pro_model')"
+            ).fetchall()
+        )
+        conn.close()
+        text_m = rows.get("text_model") or text_m
+        vision_m = rows.get("vision_model") or vision_m
+        backup_m = rows.get("backup_model") or backup_m
+        pro_m = rows.get("pro_model") or pro_m
+    except Exception:
+        pass
+    return text_m, vision_m, backup_m, pro_m
+
+
+def call_ai_with_fallback(
+    messages, mode="text", temperature=None, tools=None, tool_choice=None
+):
+    text_m, vision_m, backup_m, pro_m = get_active_models()
+    if mode == "pro":
+        candidates = [pro_m, vision_m, backup_m]
+    elif mode == "vision":
+        candidates = [vision_m, backup_m, text_m]
+    else:
+        candidates = [text_m, vision_m, backup_m]
+    models_to_try = list(dict.fromkeys(m for m in candidates if m))
+
+    last_error = None
+    for idx, model_name in enumerate(models_to_try):
+        try:
+            kwargs = {"model": model_name, "messages": messages}
+            if temperature is not None:
+                kwargs["temperature"] = temperature
+            if tools is not None:
+                kwargs["tools"] = tools
+            if tool_choice is not None:
+                kwargs["tool_choice"] = tool_choice
+
+            resp = client.chat.completions.create(**kwargs)
+            if idx > 0:
+                notify_admin_error(
+                    f"fallback_{models_to_try[0]}",
+                    f"Модель `{models_to_try[0]}` недоступна ({last_error[:100]}).\n"
+                    f"Сработал авто-резерв: `{model_name}`.\n"
+                    f"Сменить навсегда: `/model {mode} {model_name}`",
+                    cooldown=900,
+                )
+            return resp
+        except Exception as e:
+            last_error = str(e)
+            logger.warning("Model %s failed: %s", model_name, last_error)
+            if tools is not None and (
+                "tool" in last_error.lower() or "function" in last_error.lower()
+            ):
+                try:
+                    kwargs.pop("tools", None)
+                    kwargs.pop("tool_choice", None)
+                    return client.chat.completions.create(**kwargs)
+                except Exception as e2:
+                    last_error = str(e2)
+
+    notify_admin_error(
+        "all_models_failed",
+        f"Все модели недоступны (`{', '.join(models_to_try)}`).\nОшибка: `{last_error[:180]}`",
+        cooldown=300,
+    )
+    raise RuntimeError(f"All AI models failed: {last_error}")
+
+
+BOT_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Поиск актуальной информации, новостей, дат, курсов и погоды в интернете.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Поисковый запрос"}
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_webpage",
+            "description": "Чтение и извлечение текста с указанной веб-страницы по URL.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Полная ссылка http/https"}
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "generate_image",
+            "description": "Генерация нового изображения или иллюстрации по текстовому описанию.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "description": "Описание изображения"}
+                },
+                "required": ["prompt"],
+            },
+        },
+    },
+]
+
 
 user_histories = {}
 user_voices = {}  # Храним выбранный голос для каждого пользователя
@@ -100,14 +261,22 @@ def extract_image_prompt(text):
 
     for trigger in IMAGE_GENERATION_TRIGGERS:
         if folded_text.startswith(trigger) and (
-            len(folded_text) == len(trigger)
-            or not folded_text[len(trigger)].isalnum()
+            len(folded_text) == len(trigger) or not folded_text[len(trigger)].isalnum()
         ):
             return normalized_text[len(trigger) :].lstrip(" \t:,-—.!?\n")
 
     import re as _re_img
-    if _re_img.search(r"\b(сделай|сделала|создай|создала|сгенерируй|нарисуй|покажи|пришли|хочу)\b.{0,35}\b(фото|фотографию|картинку|изображение|открытку|арт|рисунок)\b", folded_text):
-        cleaned = _re_img.sub(r"^.*?(?:сделай|сделала|создай|создала|сгенерируй|нарисуй|хочу)\s+(?:мне\s+)?(?:какое-нибудь\s+|какое-то\s+|красивое\s+|красивую\s+)?(?:фото|фотографию|картинку|изображение|открытку|рисунок)\s*[,:-]?\s*", "", normalized_text, flags=_re_img.IGNORECASE).strip()
+
+    if _re_img.search(
+        r"\b(сделай|сделала|создай|создала|сгенерируй|нарисуй|покажи|пришли|хочу)\b.{0,35}\b(фото|фотографию|картинку|изображение|открытку|арт|рисунок)\b",
+        folded_text,
+    ):
+        cleaned = _re_img.sub(
+            r"^.*?(?:сделай|сделала|создай|создала|сгенерируй|нарисуй|хочу)\s+(?:мне\s+)?(?:какое-нибудь\s+|какое-то\s+|красивое\s+|красивую\s+)?(?:фото|фотографию|картинку|изображение|открытку|рисунок)\s*[,:-]?\s*",
+            "",
+            normalized_text,
+            flags=_re_img.IGNORECASE,
+        ).strip()
         return cleaned if len(cleaned) >= 4 else normalized_text
 
     return None
@@ -184,8 +353,12 @@ def show_section(chat_id, section):
 def get_soft_inline_keyboard():
     kb = types.InlineKeyboardMarkup(row_width=2)
     kb.add(
-        types.InlineKeyboardButton(text="✦ Новый диалог", callback_data="ask_clear_mem"),
-        types.InlineKeyboardButton(text="✧ Моя статистика", callback_data="show_my_stats"),
+        types.InlineKeyboardButton(
+            text="✦ Новый диалог", callback_data="ask_clear_mem"
+        ),
+        types.InlineKeyboardButton(
+            text="✧ Моя статистика", callback_data="show_my_stats"
+        ),
     )
     return kb
 
@@ -194,9 +367,7 @@ def show_welcome(message, is_new_user=False):
     user_id = message.chat.id
     NL = chr(10)
     if user_id not in user_histories:
-        user_histories[user_id] = [
-            {"role": "system", "content": get_system_prompt()}
-        ]
+        user_histories[user_id] = [{"role": "system", "content": get_system_prompt()}]
 
     try:
         m = bot.send_message(user_id, "✧", reply_markup=types.ReplyKeyboardRemove())
@@ -205,9 +376,21 @@ def show_welcome(message, is_new_user=False):
         pass
 
     if is_new_user:
-        welcome_text = "✦ *Привет, я Yulia AI*" + NL + NL + "_Твой спокойный цифровой помощник._" + NL + "Просто напиши вопрос, отправь фото, документ или голосовое — я рядом и помогу во всём."
+        welcome_text = (
+            "✦ *Привет, я Yulia AI*"
+            + NL
+            + NL
+            + "_Твой спокойный цифровой помощник._"
+            + NL
+            + "Просто напиши вопрос, отправь фото, документ или голосовое — я рядом и помогу во всём."
+        )
     else:
-        welcome_text = "✦ *Рада тебя видеть*" + NL + NL + "Продолжим? Напиши сообщение или отправь файл — я на связи."
+        welcome_text = (
+            "✦ *Рада тебя видеть*"
+            + NL
+            + NL
+            + "Продолжим? Напиши сообщение или отправь файл — я на связи."
+        )
 
     send_pretty_message(user_id, welcome_text, reply_markup=get_soft_inline_keyboard())
 
@@ -216,9 +399,7 @@ def request_memory_clear(chat_id):
     pending_memory_clear.add(chat_id)
     keyboard = types.InlineKeyboardMarkup(row_width=2)
     keyboard.add(
-        types.InlineKeyboardButton(
-            text="Да, очистить", callback_data="confirm_clear"
-        ),
+        types.InlineKeyboardButton(text="Да, очистить", callback_data="confirm_clear"),
         types.InlineKeyboardButton(text="Отмена", callback_data="cancel_clear"),
     )
     send_pretty_message(
@@ -233,6 +414,7 @@ import sqlite3
 
 ADMIN_ID = 826172970
 STATS_DB = "bot_stats.db"
+
 
 def init_stats_db():
     conn = sqlite3.connect(STATS_DB)
@@ -262,10 +444,15 @@ def init_stats_db():
             created_at TEXT
         )
     """)
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_history_user ON chat_history(user_id)")
-    conn.execute("CREATE TABLE IF NOT EXISTS reminders (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, remind_at TEXT, text TEXT, sent INTEGER DEFAULT 0)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_chat_history_user ON chat_history(user_id)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS reminders (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, remind_at TEXT, text TEXT, sent INTEGER DEFAULT 0)"
+    )
     conn.commit()
     conn.close()
+
 
 def log_usage(user_id, action_type, tokens_used=0, username=None, first_name=None):
     try:
@@ -273,7 +460,14 @@ def log_usage(user_id, action_type, tokens_used=0, username=None, first_name=Non
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         conn.execute(
             "INSERT INTO usage_logs (user_id, username, first_name, action_type, tokens_used, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (user_id, username or "", first_name or "", action_type, int(tokens_used or 0), now_str),
+            (
+                user_id,
+                username or "",
+                first_name or "",
+                action_type,
+                int(tokens_used or 0),
+                now_str,
+            ),
         )
         conn.commit()
         conn.close()
@@ -282,6 +476,7 @@ def log_usage(user_id, action_type, tokens_used=0, username=None, first_name=Non
 
 
 init_stats_db()
+
 
 class PersistentMessageList(list):
     def __init__(self, user_id, initial_items=None):
@@ -321,7 +516,7 @@ class PersistentMessageList(list):
 
 
 class PersistentHistoryStore(dict):
-    MAX_MESSAGES = 30
+    MAX_MESSAGES = 10
 
     def _load_user(self, user_id):
         msgs = [{"role": "system", "content": get_system_prompt()}]
@@ -332,8 +527,15 @@ class PersistentHistoryStore(dict):
                 (user_id, self.MAX_MESSAGES),
             ).fetchall()
             conn.close()
-            for role, content in rows:
+            for idx_r, (role, content) in enumerate(rows):
+                if (
+                    isinstance(content, str)
+                    and len(content) > 1800
+                    and idx_r < len(rows) - 2
+                ):
+                    content = content[:1800] + "\n...[сокращено]"
                 msgs.append({"role": role, "content": content})
+
         except Exception as e:
             logger.warning("Chat history load error: %s", e)
         plist = PersistentMessageList(user_id, msgs)
@@ -345,7 +547,9 @@ class PersistentHistoryStore(dict):
             return True
         try:
             conn = sqlite3.connect(STATS_DB)
-            row = conn.execute("SELECT 1 FROM chat_history WHERE user_id = ? LIMIT 1", (user_id,)).fetchone()
+            row = conn.execute(
+                "SELECT 1 FROM chat_history WHERE user_id = ? LIMIT 1", (user_id,)
+            ).fetchone()
             conn.close()
             if row:
                 self._load_user(user_id)
@@ -390,6 +594,7 @@ class PersistentHistoryStore(dict):
             pass
         super().__delitem__(user_id)
 
+
 user_histories = PersistentHistoryStore()
 last_user_photos = {}
 
@@ -397,12 +602,17 @@ last_user_photos = {}
 from bs4 import BeautifulSoup
 from ddgs import DDGS
 
+
 def fetch_url_text(url, max_chars=7000):
     try:
         import urllib3
+
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-        hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+        hdrs = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        }
         import requests as _req
+
         r = _req.get(url, headers=hdrs, timeout=15, verify=False)
         r.raise_for_status()
         html = r.content.decode("utf-8", errors="replace")
@@ -413,12 +623,18 @@ def fetch_url_text(url, max_chars=7000):
             meta_parts.append("Заголовок страницы: " + soup.title.string.strip())
         for m in soup.find_all("meta"):
             name = (m.get("name") or m.get("property") or "").lower()
-            if name in ("description", "og:title", "og:description") and m.get("content"):
+            if name in ("description", "og:title", "og:description") and m.get(
+                "content"
+            ):
                 meta_parts.append(f"{name}: {m['content'].strip()}")
 
         for tag in soup(["script", "style", "noscript"]):
             tag.decompose()
-        lines = [line.strip() for line in soup.get_text(separator="\n").splitlines() if line.strip()]
+        lines = [
+            line.strip()
+            for line in soup.get_text(separator="\n").splitlines()
+            if line.strip()
+        ]
         visible_text = "\n".join(lines)
 
         result = "\n\n".join(meta_parts + [visible_text]).strip()
@@ -434,10 +650,24 @@ def search_web_info(query, max_results=8):
     if "погод" in q_low or "weather" in q_low:
         try:
             import re, urllib.request, urllib.parse
-            clean = re.sub(r"\b(какая|какой|будет|ли|погода|погоду|в|во|на|эти|этих|завтра|сегодня|послезавтра|выходные|выходных|неделю|неделе|мо|московской|области|г|город|weather|forecast|this|weekend|tomorrow|today|in|for|on)\b", " ", q_low)
+
+            clean = re.sub(
+                r"\b(какая|какой|будет|ли|погода|погоду|в|во|на|эти|этих|завтра|сегодня|послезавтра|выходные|выходных|неделю|неделе|мо|московской|области|г|город|weather|forecast|this|weekend|tomorrow|today|in|for|on)\b",
+                " ",
+                q_low,
+            )
             clean = re.sub(r"[?.,!()\-]", " ", clean)
             city = " ".join(clean.split()).strip()
-            for suf, rep in (("москве", "Москва"), ("moscow", "Москва"), ("moscow", "Москва"), ("чехове", "Чехов"), ("серпухове", "Серпухов"), ("подольске", "Подольск"), ("санкт петербурге", "Санкт-Петербург"), ("питере", "Санкт-Петербург")):
+            for suf, rep in (
+                ("москве", "Москва"),
+                ("moscow", "Москва"),
+                ("moscow", "Москва"),
+                ("чехове", "Чехов"),
+                ("серпухове", "Серпухов"),
+                ("подольске", "Подольск"),
+                ("санкт петербурге", "Санкт-Петербург"),
+                ("питере", "Санкт-Петербург"),
+            ):
                 if suf in city:
                     city = rep
                     break
@@ -455,38 +685,66 @@ def search_web_info(query, max_results=8):
                 )
                 w = apihelper.requests.get(w_url, timeout=8).json()
                 wmo = {
-                    0: "ясно", 1: "преимущественно ясно", 2: "переменная облачность", 3: "пасмурно",
-                    45: "туман", 48: "изморозь", 51: "слабая морось", 53: "морось", 55: "сильная морось",
-                    61: "небольшой дождь", 63: "дождь", 65: "сильный дождь",
-                    71: "небольшой снег", 73: "снег", 75: "сильный снег", 77: "снежные зёрна",
-                    80: "ливень", 85: "снегопад", 86: "сильный снегопад", 95: "гроза"
+                    0: "ясно",
+                    1: "преимущественно ясно",
+                    2: "переменная облачность",
+                    3: "пасмурно",
+                    45: "туман",
+                    48: "изморозь",
+                    51: "слабая морось",
+                    53: "морось",
+                    55: "сильная морось",
+                    61: "небольшой дождь",
+                    63: "дождь",
+                    65: "сильный дождь",
+                    71: "небольшой снег",
+                    73: "снег",
+                    75: "сильный снег",
+                    77: "снежные зёрна",
+                    80: "ливень",
+                    85: "снегопад",
+                    86: "сильный снегопад",
+                    95: "гроза",
                 }
                 cur = w["current"]
-                lines = [f"Точный метеопрогноз Open-Meteo для г. {cname}: сейчас {cur['temperature_2m']}°C (ощущается как {cur['apparent_temperature']}°C), {wmo.get(cur['weather_code'], 'облачно')}, ветер {cur['wind_speed_10m']} км/ч."]
+                lines = [
+                    f"Точный метеопрогноз Open-Meteo для г. {cname}: сейчас {cur['temperature_2m']}°C (ощущается как {cur['apparent_temperature']}°C), {wmo.get(cur['weather_code'], 'облачно')}, ветер {cur['wind_speed_10m']} км/ч."
+                ]
                 daily = w["daily"]
                 for i, d_str in enumerate(daily["time"]):
                     desc = wmo.get(daily["weather_code"][i], "переменная облачность")
-                    lines.append(f"• {d_str}: ночью {daily['temperature_2m_min'][i]}°C, днём {daily['temperature_2m_max'][i]}°C, {desc}")
+                    lines.append(
+                        f"• {d_str}: ночью {daily['temperature_2m_min'][i]}°C, днём {daily['temperature_2m_max'][i]}°C, {desc}"
+                    )
                 return "\n".join(lines)
         except Exception:
             pass
     try:
         search_q = (query or "").strip()
-        if search_q and not any(y in search_q for y in ("2024", "2025", "2026", "2027")):
+        if search_q and not any(
+            y in search_q for y in ("2024", "2025", "2026", "2027")
+        ):
             search_q = f"{search_q} {datetime.now().year}"
         with DDGS(proxy="socks5h://127.0.0.1:1080", timeout=15) as ddgs:
             results = list(ddgs.text(search_q, region="ru-ru", max_results=7))
             if not results:
                 # Убираем стоп-слова (взлом, торрент, кряк и т.д.), из-за которых поисковики режут выдачу
                 import re as _re_q
-                safe_q = _re_q.sub(r"(?i)\b(взлом\w*|взлома\w*|кряк\w*|торрент\w*|пират\w*|crack\w*)\b", "", search_q).strip()
+
+                safe_q = _re_q.sub(
+                    r"(?i)\b(взлом\w*|взлома\w*|кряк\w*|торрент\w*|пират\w*|crack\w*)\b",
+                    "",
+                    search_q,
+                ).strip()
                 if safe_q and safe_q != search_q:
                     results = list(ddgs.text(safe_q, region="ru-ru", max_results=7))
         if not results:
             return "По запросу ничего не найдено. ВНИМАНИЕ: запрещено отвечать устаревшими данными до 2025 года, честно сообщи пользователю, что свежих данных в поиске не найдено."
         formatted = []
         for idx, item in enumerate(results, 1):
-            formatted.append(f"{idx}. {item.get('title', '')}\n{item.get('body', '')}\nИсточник: {item.get('href', '')}")
+            formatted.append(
+                f"{idx}. {item.get('title', '')}\n{item.get('body', '')}\nИсточник: {item.get('href', '')}"
+            )
         return "\n\n".join(formatted)
     except Exception as e:
         return f"Ошибка веб-поиска: {e}"
@@ -494,7 +752,15 @@ def search_web_info(query, max_results=8):
 
 def get_system_prompt():
     now_dt = datetime.now()
-    days_ru = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
+    days_ru = [
+        "понедельник",
+        "вторник",
+        "среда",
+        "четверг",
+        "пятница",
+        "суббота",
+        "воскресенье",
+    ]
     today = f"{now_dt.strftime('%d.%m.%Y')} ({days_ru[now_dt.weekday()]}), время {now_dt.strftime('%H:%M')}"
     return f"""Ты — умный, внимательный и проактивный мультимодальный ИИ-помощник в Telegram.
 Тебя зовут Yulia AI, но НИКОГДА не начинай ответы со слов «Я, Yulia AI...» и не представляйся без прямого вопроса «Кто ты?». Отвечай сразу по существу вопроса.
@@ -522,6 +788,7 @@ def get_system_prompt():
 
 def keep_typing(chat_id, action="typing"):
     stop_event = threading.Event()
+
     def _worker():
         while not stop_event.is_set():
             try:
@@ -529,6 +796,7 @@ def keep_typing(chat_id, action="typing"):
             except Exception:
                 pass
             stop_event.wait(4.0)
+
     th = threading.Thread(target=_worker, daemon=True)
     th.start()
     try:
@@ -536,29 +804,78 @@ def keep_typing(chat_id, action="typing"):
     finally:
         stop_event.set()
 
+
 def ask_claude(user_id, user_text):
     fresh_sys = {"role": "system", "content": get_system_prompt()}
     if user_id not in user_histories:
         user_histories[user_id] = [fresh_sys]
-    elif len(user_histories[user_id]) > 0 and user_histories[user_id].__getitem__(0).get("role") == "system":
-        user_histories[user_id].__setitem__(0, fresh_sys)
+    elif (
+        len(user_histories[user_id]) > 0
+        and user_histories[user_id][0].get("role") == "system"
+    ):
+        user_histories[user_id][0] = fresh_sys
 
     user_histories[user_id].append({"role": "user", "content": user_text})
 
-    try:
-        response = client.chat.completions.create(
-            model="gemini-2.5-flash",
-            messages=user_histories[user_id],
-            temperature=0.6,
-            tools=BOT_TOOLS,
-            tool_choice="auto",
+    q_low = user_text.lower()
+    fresh_triggers = (
+        "когда выйдет",
+        "когда вышла",
+        "дата выхода",
+        "релиз",
+        "взломали",
+        "взломают",
+        "новости",
+        "курс ",
+        "сколько стоит",
+        "цена ",
+        "сегодня",
+        "вчера",
+        "погода",
+        "2026",
+        "последние",
+        "актуальн",
+        "сейчас в ",
+        "кто победил",
+        "счет матча",
+    )
+    is_refine = user_text.startswith(
+        (
+            "Сократи свой предыдущий ответ",
+            "Раскрой свой предыдущий ответ",
+            "Объясни свой предыдущий ответ",
+            "Предложи другой",
         )
-    except Exception:
-        response = client.chat.completions.create(
-            model="gemini-2.5-flash",
-            messages=user_histories[user_id],
-            temperature=0.6,
+    )
+
+    # Предварительный поиск ДО вызова ИИ (убирает двойные запросы и лишние списания)
+    if not is_refine and any(t in q_low for t in fresh_triggers):
+        bot.send_chat_action(user_id, "typing")
+        web_data = search_web_info(user_text[:120])
+        search_prompt = (
+            f"Вопрос пользователя: {user_text}\n\n"
+            f"[АКТУАЛЬНЫЕ ДАННЫЕ ИЗ ПОИСКА В ИНТЕРНЕТЕ]:\n{web_data}\n\n"
+            f"[ИНСТРУКЦИЯ: Ответь на вопрос пользователя естественно и по существу, опираясь на найденные факты и текущую дату.]"
         )
+        temp_messages = list(user_histories[user_id][:-1]) + [
+            {"role": "user", "content": search_prompt}
+        ]
+        resp = call_ai_with_fallback(
+            messages=temp_messages, mode="text", temperature=0.4
+        )
+        used_tokens = getattr(getattr(resp, "usage", None), "total_tokens", 0)
+        log_usage(user_id, "text", used_tokens)
+        answer = resp.choices[0].message.content or ""
+        user_histories[user_id].append({"role": "assistant", "content": answer})
+        return answer
+
+    response = call_ai_with_fallback(
+        messages=user_histories[user_id],
+        mode="text",
+        temperature=0.6,
+        tools=BOT_TOOLS,
+        tool_choice="auto",
+    )
     used_tokens = getattr(getattr(response, "usage", None), "total_tokens", 0)
     log_usage(user_id, "text", used_tokens)
 
@@ -566,18 +883,22 @@ def ask_claude(user_id, user_text):
     tool_calls = getattr(msg, "tool_calls", None)
 
     if tool_calls:
-        import json as _json
         call = tool_calls[0]
         fn_name = call.function.name
         try:
-            args = _json.loads(call.function.arguments or "{}")
+            args = json.loads(call.function.arguments or "{}")
         except Exception:
             args = {}
 
         if fn_name == "generate_image":
             img_prompt = args.get("prompt") or user_text
             generate_and_send_image(user_id, img_prompt)
-            user_histories[user_id].append({"role": "assistant", "content": f"[Сгенерировано изображение: {img_prompt}]"})
+            user_histories[user_id].append(
+                {
+                    "role": "assistant",
+                    "content": f"[Сгенерировано изображение: {img_prompt}]",
+                }
+            )
             return None
 
         if fn_name == "web_search":
@@ -599,7 +920,10 @@ def ask_claude(user_id, user_text):
                     {
                         "id": call.id,
                         "type": "function",
-                        "function": {"name": fn_name, "arguments": call.function.arguments},
+                        "function": {
+                            "name": fn_name,
+                            "arguments": call.function.arguments,
+                        },
                     }
                 ],
             },
@@ -609,10 +933,7 @@ def ask_claude(user_id, user_text):
                 "content": tool_result,
             },
         ]
-        second_resp = client.chat.completions.create(
-            model="gemini-2.5-flash",
-            messages=msgs_with_tool,
-        )
+        second_resp = call_ai_with_fallback(messages=msgs_with_tool, mode="text")
         used_tokens_2 = getattr(getattr(second_resp, "usage", None), "total_tokens", 0)
         log_usage(user_id, "text", used_tokens_2)
         answer = second_resp.choices[0].message.content
@@ -620,52 +941,16 @@ def ask_claude(user_id, user_text):
         return answer
 
     answer = msg.content or ""
-    ans_low = answer.lower()
-    q_low = user_text.lower()
-    fresh_triggers = (
-        "когда выйдет", "когда вышла", "дата выхода", "релиз", "взломали", "взломают",
-        "новости", "курс ", "сколько стоит", "цена ", "сегодня", "вчера", "погода",
-        "2026", "последние", "актуальн", "сейчас в ", "кто победил", "счет матча"
-    )
-    fake_tool_text = any(w in ans_low for w in ("web_search", "инструмент:", "воспользуюсь поиском", "сейчас проверю в интернете"))
-    needs_search = fake_tool_text or any(t in q_low for t in fresh_triggers)
-
-    if needs_search and not user_text.startswith("Сократи свой предыдущий ответ") and not user_text.startswith("Раскрой свой предыдущий ответ") and not user_text.startswith("Объясни свой предыдущий ответ") and not user_text.startswith("Предложи другой"):
-        bot.send_chat_action(user_id, "typing")
-        try:
-            q_gen = client.chat.completions.create(
-                model="gemini-2.5-flash",
-                messages=[{
-                    "role": "user",
-                    "content": f"Преврати этот вопрос в 1 короткий, точный поисковый запрос для Google/DuckDuckGo (3-6 ключевых слов, без кавычек и пояснений): {user_text}"
-                }],
-                temperature=0.1,
-            )
-            clean_query = (q_gen.choices.__getitem__(0).message.content or user_text).strip().strip('"')
-        except Exception:
-            clean_query = user_text
-        web_data = search_web_info(clean_query)
-        search_prompt = (
-            f"Вопрос пользователя: {user_text}\n\n"
-            f"[АКТУАЛЬНЫЕ ДАННЫЕ ИЗ ПОИСКА В ИНТЕРНЕТЕ]:\n{web_data}\n\n"
-            f"[ИНСТРУКЦИЯ: Ответь на вопрос пользователя естественно и по существу, опираясь на найденные факты и текущую дату. "
-            f"Никогда не пиши фразы 'предоставленные результаты поиска', 'подожди', 'воспользуюсь поиском' или 'web_search'.]"
-        )
-        temp_messages = list(user_histories[user_id][:-1]) + [{"role": "user", "content": search_prompt}]
-        second_resp = client.chat.completions.create(
-            model="gemini-2.5-flash",
-            messages=temp_messages,
-            temperature=0.4,
-        )
-        used_tokens_2 = getattr(getattr(second_resp, "usage", None), "total_tokens", 0)
-        log_usage(user_id, "text", used_tokens_2)
-        answer = second_resp.choices[0].message.content or answer
 
     fake_img_phrases = (
-        "вот как это может выглядеть", "вот как может выглядеть",
-        "забыла прикрепить изображение", "сейчас прикреплю", "вот ваше фото", "вот твоё фото"
+        "вот как это может выглядеть",
+        "вот как может выглядеть",
+        "забыла прикрепить изображение",
+        "сейчас прикреплю",
+        "вот ваше фото",
+        "вот твоё фото",
     )
-    if any(p in (answer or "").lower() for p in fake_img_phrases):
+    if any(p in answer.lower() for p in fake_img_phrases):
         if user_id in last_user_photos:
             try:
                 bot.send_chat_action(user_id, "upload_photo")
@@ -680,7 +965,7 @@ def ask_claude(user_id, user_text):
                         prompt=f"Edit this exact room/photo according to the user's request and description: {user_text}. {answer[:350]}",
                         size="1024x1024",
                     )
-                ed_data = ed_resp.data.__getitem__(0)
+                ed_data = ed_resp.data[0]
                 if getattr(ed_data, "url", None):
                     urllib.request.urlretrieve(ed_data.url, out_f)
                 elif getattr(ed_data, "b64_json", None):
@@ -689,12 +974,20 @@ def ask_claude(user_id, user_text):
                 with open(out_f, "rb") as out_p:
                     p_buf = compress_image_bytes(out_p.read())
                 t_url = upload_to_temp_host(p_buf.getvalue())
-                bot.send_photo(user_id, t_url, caption="✨ *Визуализация по твоему фото*", parse_mode="Markdown")
+                bot.send_photo(
+                    user_id,
+                    t_url,
+                    caption="✨ *Визуализация по твоему фото*",
+                    parse_mode="Markdown",
+                )
                 log_usage(user_id, "image_edit", 0)
             except Exception as _fe:
                 logger.warning("Follow-up photo edit failed: %s", _fe)
             finally:
-                for _fn in (f"followup_in_{user_id}.jpg", f"followup_out_{user_id}.png"):
+                for _fn in (
+                    f"followup_in_{user_id}.jpg",
+                    f"followup_out_{user_id}.png",
+                ):
                     if os.path.exists(_fn):
                         os.remove(_fn)
         else:
@@ -706,10 +999,13 @@ def ask_claude(user_id, user_text):
 
 def _send_single_chunk(chat_id, chunk, reply_markup=None):
     import time as _time, re as _re
-    chunk = _re.sub(r'(?m)^#{1,6}\s*', '', chunk)
+
+    chunk = _re.sub(r"(?m)^#{1,6}\s*", "", chunk)
     for attempt in range(3):
         try:
-            bot.send_message(chat_id, chunk, parse_mode="Markdown", reply_markup=reply_markup)
+            bot.send_message(
+                chat_id, chunk, parse_mode="Markdown", reply_markup=reply_markup
+            )
             return
         except apihelper.ApiTelegramException as error:
             if "can't parse entities" in error.description.lower():
@@ -724,10 +1020,14 @@ def _send_single_chunk(chat_id, chunk, reply_markup=None):
 
 def send_pretty_message(chat_id, text, reply_markup=None):
     if isinstance(text, list):
-        text = "".join(item.get("text", str(item)) if isinstance(item, dict) else str(item) for item in text)
+        text = "".join(
+            item.get("text", str(item)) if isinstance(item, dict) else str(item)
+            for item in text
+        )
     if not text:
         return
     import re as _re_md
+
     text = _re_md.sub(r"\*\*(.+?)\*\*", r"*\1*", text)
     text = _re_md.sub(r"(?m)^#{1,6}\s+(.+)$", r"*\1*", text)
     max_len = 1200
@@ -748,8 +1048,14 @@ def send_pretty_message(chat_id, text, reply_markup=None):
         parts.append(remaining)
     for idx, part in enumerate(parts):
         if part:
-            _send_single_chunk(chat_id, part, reply_markup=reply_markup if idx == len(parts) - 1 else None)
-            import time as _t; _t.sleep(0.35)
+            _send_single_chunk(
+                chat_id,
+                part,
+                reply_markup=reply_markup if idx == len(parts) - 1 else None,
+            )
+            import time as _t
+
+            _t.sleep(0.35)
 
 
 def download_telegram_file(file_path):
@@ -763,12 +1069,15 @@ def download_telegram_file(file_path):
         r = None
         for attempt in range(3):
             try:
-                r = apihelper.requests.get(file_url, headers=hdrs, proxies=apihelper.proxy, timeout=(15, 30))
+                r = apihelper.requests.get(
+                    file_url, headers=hdrs, proxies=apihelper.proxy, timeout=(15, 30)
+                )
                 break
             except Exception as req_err:
                 if attempt == 2:
                     raise req_err
                 import time as _t_dl
+
                 _t_dl.sleep(1.2)
         if r.status_code not in (200, 206):
             if offset == 0:
@@ -782,6 +1091,7 @@ def download_telegram_file(file_path):
             break
         offset += len(data)
     return b"".join(chunks)
+
 
 def upload_to_temp_host(jpeg_bytes):
     hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
@@ -800,7 +1110,9 @@ def upload_to_temp_host(jpeg_bytes):
         pass
     # 2. Запасной вариант: freeimage.host
     r2 = apihelper.requests.post(
-        "https://" + "freeimage.host" + "/api/1/upload?key=6d207e02198a847aa98d0a2a901485a5",
+        "https://"
+        + "freeimage.host"
+        + "/api/1/upload?key=6d207e02198a847aa98d0a2a901485a5",
         files={"source": ("image.jpg", jpeg_bytes, "image/jpeg")},
         headers=hdrs,
         timeout=15,
@@ -840,11 +1152,17 @@ def build_vision_content(raw_bytes, prompt_text):
 
     content = [{"type": "text", "text": prompt_text}]
     for b64_item in images_b64:
-        content.append({
-            "type": "image_url",
-            "image_url": {"url": f"data:image/jpeg;base64,{b64_item}", "detail": "high"},
-        })
+        content.append(
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": f"data:image/jpeg;base64,{b64_item}",
+                    "detail": "high",
+                },
+            }
+        )
     return content
+
 
 def compress_image_bytes(raw_bytes, max_side=768, quality=72):
     img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
@@ -855,13 +1173,24 @@ def compress_image_bytes(raw_bytes, max_side=768, quality=72):
     buf.name = "image.jpg"
     return buf
 
+
 def generate_and_send_image(user_id, prompt_text):
     send_pretty_message(user_id, "🎨 *Готовлю изображение…*")
 
     try:
         # Генерируем изображение через GPT image 2.6 в BotHub
         img_response = client.images.generate(
-            model="seedream-5-0-flash", prompt=(prompt_text + ", no text, no words, no letters, no watermark" if not any(w in prompt_text.lower() for w in ("надпись", "текст", "напиши", "с надписью", "цитат")) else prompt_text), size="1024x1024", n=1
+            model="seedream-5-0-flash",
+            prompt=(
+                prompt_text + ", no text, no words, no letters, no watermark"
+                if not any(
+                    w in prompt_text.lower()
+                    for w in ("надпись", "текст", "напиши", "с надписью", "цитат")
+                )
+                else prompt_text
+            ),
+            size="1024x1024",
+            n=1,
         )
 
         image_data = img_response.data[0]
@@ -871,11 +1200,15 @@ def generate_and_send_image(user_id, prompt_text):
         if getattr(image_data, "b64_json", None):
             photo_buf = compress_image_bytes(base64.b64decode(image_data.b64_json))
             temp_url = upload_to_temp_host(photo_buf.getvalue())
-            bot.send_photo(user_id, temp_url, caption=caption_text, parse_mode="Markdown")
+            bot.send_photo(
+                user_id, temp_url, caption=caption_text, parse_mode="Markdown"
+            )
             log_usage(user_id, "image_gen", 0)
         elif getattr(image_data, "url", None):
             try:
-                bot.send_photo(user_id, image_data.url, caption=caption_text, parse_mode="Markdown")
+                bot.send_photo(
+                    user_id, image_data.url, caption=caption_text, parse_mode="Markdown"
+                )
                 log_usage(user_id, "image_gen", 0)
             except Exception:
                 resp = apihelper.requests.get(
@@ -887,7 +1220,9 @@ def generate_and_send_image(user_id, prompt_text):
                 with open(filename, "wb") as f:
                     f.write(resp.content)
                 with open(filename, "rb") as photo_file:
-                    bot.send_photo(user_id, photo_file, caption=caption_text, parse_mode="Markdown")
+                    bot.send_photo(
+                        user_id, photo_file, caption=caption_text, parse_mode="Markdown"
+                    )
                 os.remove(filename)
         else:
             raise ValueError("Empty image response from API")
@@ -898,6 +1233,47 @@ def generate_and_send_image(user_id, prompt_text):
             user_id,
             "Не получилось подготовить изображение. Попробуй ещё раз "
             "или измени описание.",
+        )
+
+
+@bot.message_handler(commands=["model"])
+def model_command(message):
+    if message.chat.id != ADMIN_ID:
+        return
+    parts = (message.text or "").split()
+    text_m, vision_m, backup_m, pro_m = get_active_models()
+    if len(parts) == 1:
+        info = (
+            "🤖 *Текущие модели Yulia AI:*\n\n"
+            f"• *Текст и чат (text):* `{text_m}`\n"
+            f"• *Фото и скрины (vision):* `{vision_m}`\n"
+            f"• *Резервная (backup):* `{backup_m}`\n"
+            f"• *Олимпиадная (pro):* `{pro_m}`\n\n"
+            "Сменить любую без захода на сервер:\n"
+            "`/model text gemini-3.1-flash-lite`\n"
+            "`/model vision gemini-3-flash-preview`\n"
+            "`/model backup gemini-3.8-flash`"
+        )
+        send_pretty_message(message.chat.id, info)
+        return
+    if len(parts) >= 3 and parts[1].lower() in ("text", "vision", "backup", "pro"):
+        slot = parts[1].lower() + "_model"
+        new_model = parts[2].strip()
+        conn = sqlite3.connect(STATS_DB)
+        conn.execute(
+            "INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)",
+            (slot, new_model),
+        )
+        conn.commit()
+        conn.close()
+        send_pretty_message(
+            message.chat.id,
+            f"✅ Модель для *{parts[1].lower()}* обновлена на `{new_model}`!",
+        )
+    else:
+        send_pretty_message(
+            message.chat.id,
+            "Формат: `/model text название_модели` (слоты: `text`, `vision`, `backup`, `pro`).",
         )
 
 
@@ -930,20 +1306,24 @@ def stats_command(message):
         total_req, u_tokens, img_cnt, vis_cnt, txt_cnt = cur.fetchone()
         conn.close()
 
-        spent_caps = int(round((u_tokens or 0) * COST_PER_TOKEN + (img_cnt or 0) * COST_PER_IMAGE))
+        spent_caps = int(
+            round((u_tokens or 0) * COST_PER_TOKEN + (img_cnt or 0) * COST_PER_IMAGE)
+        )
         spent_rub = round(spent_caps * 0.0002, 2)
 
-        report = NL.join([
-            "✦ *Твоя статистика Yulia AI*",
-            "───────────────",
-            f"◈ *Запросов выполнено:* {total_req or 0}",
-            f"◈ *Потрачено ресурсов:* ~{spent_caps:,} CAPS (~{spent_rub} ₽)",
-            "",
-            "✧ *По задачам:*",
-            f"• Диалоги и поиск: {txt_cnt or 0}",
-            f"• Разбор фото и задач: {vis_cnt or 0}",
-            f"• Генерация картинок: {img_cnt or 0}",
-        ]).replace(",", " ")
+        report = NL.join(
+            [
+                "✦ *Твоя статистика Yulia AI*",
+                "───────────────",
+                f"◈ *Запросов выполнено:* {total_req or 0}",
+                f"◈ *Потрачено ресурсов:* ~{spent_caps:,} CAPS (~{spent_rub} ₽)",
+                "",
+                "✧ *По задачам:*",
+                f"• Диалоги и поиск: {txt_cnt or 0}",
+                f"• Разбор фото и задач: {vis_cnt or 0}",
+                f"• Генерация картинок: {img_cnt or 0}",
+            ]
+        ).replace(",", " ")
         send_pretty_message(user_id, report)
         return
 
@@ -951,8 +1331,7 @@ def stats_command(message):
     row_caps = cur.fetchone()
     base_caps = float(row_caps.__getitem__(0)) if row_caps else 2521353.0
 
-    cur.execute(
-        """
+    cur.execute("""
         SELECT
             COUNT(DISTINCT user_id),
             COUNT(*),
@@ -962,12 +1341,10 @@ def stats_command(message):
             SUM(CASE WHEN action_type = 'text' THEN 1 ELSE 0 END)
         FROM usage_logs
         WHERE action_type NOT IN ('visit', 'good_answer')
-        """
-    )
+        """)
     uniq_users, total_reqs, total_tokens, img_cnt, vis_cnt, txt_cnt = cur.fetchone()
 
-    cur.execute(
-        """
+    cur.execute("""
         SELECT
             user_id,
             MAX(username),
@@ -980,8 +1357,7 @@ def stats_command(message):
         GROUP BY user_id
         ORDER BY MAX(id) DESC
         LIMIT 8
-        """
-    )
+        """)
     recent_users = cur.fetchall()
     cur.execute("SELECT COUNT(*) FROM usage_logs WHERE action_type = 'good_answer'")
     good_cnt = cur.fetchone().__getitem__(0) or 0
@@ -1019,14 +1395,22 @@ def stats_command(message):
                 except Exception:
                     pass
             label = f"@{uname}" if uname else (fname or str(uid))
-            u_spent = int(round((utok or 0) * COST_PER_TOKEN + (uimg or 0) * COST_PER_IMAGE))
+            u_spent = int(
+                round((utok or 0) * COST_PER_TOKEN + (uimg or 0) * COST_PER_IMAGE)
+            )
             u_rub = round(u_spent * 0.0002, 2)
             lines.append(f"  • {label}: {cnt} запр. (~{u_spent:,} CAPS / ~{u_rub} ₽)")
 
     report = NL.join(lines).replace(",", " ")
     card_buf = build_stats_card(
-        rem_caps, rem_rub, uniq_users or 0, total_reqs or 0,
-        total_tokens or 0, img_cnt or 0, vis_cnt or 0, txt_cnt or 0
+        rem_caps,
+        rem_rub,
+        uniq_users or 0,
+        total_reqs or 0,
+        total_tokens or 0,
+        img_cnt or 0,
+        vis_cnt or 0,
+        txt_cnt or 0,
     )
     if card_buf:
         cap_lines = ["*Расход по пользователям:*"]
@@ -1037,26 +1421,35 @@ def stats_command(message):
                 if not fname and not uname:
                     try:
                         _c = bot.get_chat(uid)
-                        fname = getattr(_c, 'first_name', None)
-                        uname = getattr(_c, 'username', None)
+                        fname = getattr(_c, "first_name", None)
+                        uname = getattr(_c, "username", None)
                     except Exception:
                         pass
-                label = f'@{uname}' if uname else (fname or str(uid))
-                u_spent = int(round((utok or 0) * COST_PER_TOKEN + (uimg or 0) * COST_PER_IMAGE))
+                label = f"@{uname}" if uname else (fname or str(uid))
+                u_spent = int(
+                    round((utok or 0) * COST_PER_TOKEN + (uimg or 0) * COST_PER_IMAGE)
+                )
                 u_rub = round(u_spent * 0.0002, 2)
-                cap_lines.append(f'  • {label}: {cnt} запр. (~{u_spent:,} CAPS / ~{u_rub} ₽)')
-        caption_txt = NL.join(cap_lines).replace(',', ' ')
+                cap_lines.append(
+                    f"  • {label}: {cnt} запр. (~{u_spent:,} CAPS / ~{u_rub} ₽)"
+                )
+        caption_txt = NL.join(cap_lines).replace(",", " ")
         try:
             card_url = upload_to_temp_host(card_buf.getvalue())
-            bot.send_photo(user_id, card_url, caption=caption_txt, parse_mode='Markdown')
+            bot.send_photo(
+                user_id, card_url, caption=caption_txt, parse_mode="Markdown"
+            )
         except Exception:
-                card_buf.seek(0)
-                bot.send_photo(user_id, card_buf, caption=caption_txt, parse_mode="Markdown")
+            card_buf.seek(0)
+            bot.send_photo(
+                user_id, card_buf, caption=caption_txt, parse_mode="Markdown"
+            )
         except Exception as _card_err:
             logger.warning("Stats card send failed, fallback to text: %s", _card_err)
             send_pretty_message(user_id, report)
     else:
         send_pretty_message(user_id, report)
+
 
 @bot.message_handler(commands=["balance"])
 def set_balance_command(message):
@@ -1064,22 +1457,40 @@ def set_balance_command(message):
         return
     parts = (message.text or "").split()
     if len(parts) < 2 or not parts[1].isdigit():
-        send_pretty_message(message.chat.id, "Укажи текущий баланс CAPS числом, например: `/balance 2732524`")
+        send_pretty_message(
+            message.chat.id,
+            "Укажи текущий баланс CAPS числом, например: `/balance 2732524`",
+        )
         return
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     conn = sqlite3.connect(STATS_DB)
-    conn.execute("INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('base_caps', ?)", (parts[1],))
-    conn.execute("INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('base_caps_ts', ?)", (now_str,))
+    conn.execute(
+        "INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('base_caps', ?)",
+        (parts[1],),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('base_caps_ts', ?)",
+        (now_str,),
+    )
     conn.commit()
     conn.close()
     val_fmt = f"{int(parts[1]):,}".replace(",", " ")
-    send_pretty_message(message.chat.id, f"✅ Стартовый баланс зафиксирован: *{val_fmt} CAPS*. Теперь `/stats` будет автоматически считать остаток!")
+    send_pretty_message(
+        message.chat.id,
+        f"✅ Стартовый баланс зафиксирован: *{val_fmt} CAPS*. Теперь `/stats` будет автоматически считать остаток!",
+    )
 
 
 @bot.message_handler(commands=["start"])
 def start_message(message):
     user_id = message.chat.id
-    log_usage(user_id, "visit", 0, getattr(message.from_user, "username", None), getattr(message.from_user, "first_name", None))
+    log_usage(
+        user_id,
+        "visit",
+        0,
+        getattr(message.from_user, "username", None),
+        getattr(message.from_user, "first_name", None),
+    )
     try:
         bot.send_photo(user_id, "https://iili.io/oq9QW3g.png")
     except Exception as e:
@@ -1090,6 +1501,7 @@ def start_message(message):
 def _start_reminder_worker():
     def _loop():
         import time as _t_rem
+
         while True:
             try:
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1125,7 +1537,10 @@ _start_reminder_worker()
 
 def _try_handle_reminder(user_id, text):
     low = (text or "").strip().lower()
-    if not any(low.startswith(p) or f" {p}" in low for p in ("напомни", "напомнить", "поставь напоминание", "создай напоминание")):
+    if not any(
+        low.startswith(p) or f" {p}" in low
+        for p in ("напомни", "напомнить", "поставь напоминание", "создай напоминание")
+    ):
         return None
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     parse_prompt = (
@@ -1136,14 +1551,16 @@ def _try_handle_reminder(user_id, text):
         f"Если время не указано вообще, поставь через 1 час от текущего времени."
     )
     try:
-        resp = client.chat.completions.create(
-            model="gemini-2.5-flash",
+        resp = call_ai_with_fallback(
             messages=[{"role": "user", "content": parse_prompt}],
+            mode="text",
             temperature=0.0,
         )
+
         raw = (resp.choices.__getitem__(0).message.content or "").strip()
         raw = raw.replace("```json", "").replace("```", "").strip()
         import json as _json_rem
+
         data = _json_rem.loads(raw)
         remind_at = data.get("remind_at")
         task_text = (data.get("task") or text).strip()
@@ -1167,10 +1584,29 @@ def _try_handle_last_photo_edit(user_id, text):
         return False
     low = (text or "").strip().lower()
     edit_words = (
-        "измени", "изменить", "замени", "заменить", "поменяй", "поменять",
-        "убери", "убрать", "удали", "удалить", "отредактируй", "сделай",
-        "сделать", "преврати", "перерисуй", "добавь", "добавить",
-        "фон на фото", "в стиле", "перекрась", "приклей", "на этом фото", "на последнем фото"
+        "измени",
+        "изменить",
+        "замени",
+        "заменить",
+        "поменяй",
+        "поменять",
+        "убери",
+        "убрать",
+        "удали",
+        "удалить",
+        "отредактируй",
+        "сделай",
+        "сделать",
+        "преврати",
+        "перерисуй",
+        "добавь",
+        "добавить",
+        "фон на фото",
+        "в стиле",
+        "перекрась",
+        "приклей",
+        "на этом фото",
+        "на последнем фото",
     )
     if not any(w in low for w in edit_words):
         return False
@@ -1199,7 +1635,12 @@ def _try_handle_last_photo_edit(user_id, text):
         with open(out_f, "rb") as out_p:
             p_buf = compress_image_bytes(out_p.read())
         t_url = upload_to_temp_host(p_buf.getvalue())
-        bot.send_photo(user_id, t_url, caption=f"✨ Готово! Задача: _{text}_", parse_mode="Markdown")
+        bot.send_photo(
+            user_id,
+            t_url,
+            caption=f"✨ Готово! Задача: _{text}_",
+            parse_mode="Markdown",
+        )
         log_usage(user_id, "image_edit", 0)
         return True
     except Exception as _ve:
@@ -1273,6 +1714,7 @@ def handle_voice(message):
 
 def _merge_images_side_by_side(images_bytes_list):
     import io
+
     pil_images = [Image.open(io.BytesIO(b)).convert("RGB") for b in images_bytes_list]
     if len(pil_images) == 1:
         buf = io.BytesIO()
@@ -1302,10 +1744,29 @@ def _process_photo_items(user_id, items_list):
     count = len(items_list)
 
     edit_keywords = (
-        "измени", "изменить", "замени", "заменить", "поменяй", "поменять",
-        "убери", "убрать", "удали", "удалить", "отредактируй", "сделай",
-        "сделать", "преврати", "перерисуй", "добавь", "добавить",
-        "фон на фото", "в стиле", "объедини", "совмести", "помести", "перенеси"
+        "измени",
+        "изменить",
+        "замени",
+        "заменить",
+        "поменяй",
+        "поменять",
+        "убери",
+        "убрать",
+        "удали",
+        "удалить",
+        "отредактируй",
+        "сделай",
+        "сделать",
+        "преврати",
+        "перерисуй",
+        "добавь",
+        "добавить",
+        "фон на фото",
+        "в стиле",
+        "объедини",
+        "совмести",
+        "помести",
+        "перенеси",
     )
 
     # 1. Режим редактирования / объединения фото
@@ -1333,12 +1794,28 @@ def _process_photo_items(user_id, items_list):
 
             cap_low = user_caption.lower()
             style_transfer_words = (
-                "как на первом", "как на 1", "с первого фото", "с 1 фото",
-                "как на втором", "как на 2", "со второго фото", "со 2 фото",
-                "прическ", "причёск", "стрижк", "волос", "одежд", "образ",
-                "макияж", "цвет глаз", "в стиле первого", "в стиле второго"
+                "как на первом",
+                "как на 1",
+                "с первого фото",
+                "с 1 фото",
+                "как на втором",
+                "как на 2",
+                "со второго фото",
+                "со 2 фото",
+                "прическ",
+                "причёск",
+                "стрижк",
+                "волос",
+                "одежд",
+                "образ",
+                "макияж",
+                "цвет глаз",
+                "в стиле первого",
+                "в стиле второго",
             )
-            is_style_transfer = len(raw_images) > 1 and any(w in cap_low for w in style_transfer_words)
+            is_style_transfer = len(raw_images) > 1 and any(
+                w in cap_low for w in style_transfer_words
+            )
 
             if is_style_transfer:
                 # Если явно указано "на втором" / "на 2" — меняем второе фото по образцу первого
@@ -1354,12 +1831,13 @@ def _process_photo_items(user_id, items_list):
                     ref_bytes,
                     f"Describe ONLY the specific visual attribute mentioned in this user request ({user_caption}) "
                     f"from this reference photo in vivid, concrete detail in English (e.g. exact hairstyle, length, texture, hair color, or clothing). "
-                    f"Output 1-2 short descriptive sentences without mentioning the person's face."
+                    f"Output 1-2 short descriptive sentences without mentioning the person's face.",
                 )
-                ref_resp = client.chat.completions.create(
-                    model="gemini-2.5-flash",
+                ref_resp = call_ai_with_fallback(
                     messages=[{"role": "user", "content": ref_msg}],
+                    mode="vision",
                 )
+
                 ref_description = ref_resp.choices[0].message.content.strip()
 
                 # 2. Отправляем в генерацию ТОЛЬКО целевое фото (без второго человека!)
@@ -1419,7 +1897,9 @@ def _process_photo_items(user_id, items_list):
                     "и попробуй ещё раз.",
                 )
             except Exception:
-                logger.exception("Could not notify user %s about photo failure", user_id)
+                logger.exception(
+                    "Could not notify user %s about photo failure", user_id
+                )
         finally:
             for filename in (input_filename, output_filename):
                 try:
@@ -1464,25 +1944,38 @@ def _process_photo_items(user_id, items_list):
 
         image_message = build_vision_content(merged_bytes, analysis_prompt)
 
-        response = client.chat.completions.create(
-            model=("gemini-2.5-pro" if "олимпиад" in analysis_prompt.lower() else "gemini-2.5-flash"),
+        response = call_ai_with_fallback(
             messages=[
                 {"role": "system", "content": get_system_prompt()},
                 {"role": "user", "content": image_message},
             ],
+            mode=("pro" if "олимпиад" in analysis_prompt.lower() else "vision"),
         )
 
         used_vis = getattr(getattr(response, "usage", None), "total_tokens", 0)
         log_usage(user_id, "image_vision", used_vis)
         answer = response.choices[0].message.content
         user_histories[user_id].append(
-            {"role": "user", "content": f"[Пользователь отправил фото ({count} шт.): {analysis_prompt}]"}
+            {
+                "role": "user",
+                "content": f"[Пользователь отправил фото ({count} шт.): {analysis_prompt}]",
+            }
         )
         user_histories[user_id].append({"role": "assistant", "content": answer})
         send_pretty_message(user_id, answer, reply_markup=build_answer_actions_kb())
 
         cap_low_vis = (user_caption or "").lower()
-        want_visual = any(w in cap_low_vis for w in ("прикрепи фото", "покажи", "нарисуй", "визуализ", "сделай фото", "как будет выглядеть"))
+        want_visual = any(
+            w in cap_low_vis
+            for w in (
+                "прикрепи фото",
+                "покажи",
+                "нарисуй",
+                "визуализ",
+                "сделай фото",
+                "как будет выглядеть",
+            )
+        )
         if want_visual:
             try:
                 bot.send_chat_action(user_id, "upload_photo")
@@ -1511,12 +2004,20 @@ def _process_photo_items(user_id, items_list):
                 with open(out_f, "rb") as out_p:
                     p_buf = compress_image_bytes(out_p.read())
                 t_url = upload_to_temp_host(p_buf.getvalue())
-                bot.send_photo(user_id, t_url, caption="✨ *Пример визуализации на твоём фото*", parse_mode="Markdown")
+                bot.send_photo(
+                    user_id,
+                    t_url,
+                    caption="✨ *Пример визуализации на твоём фото*",
+                    parse_mode="Markdown",
+                )
                 log_usage(user_id, "image_edit", 0)
             except Exception as _ve:
                 logger.warning("Visual follow-up edit failed: %s", _ve)
             finally:
-                for _fn in (f"vis_edit_in_{user_id}.jpg", f"vis_edit_out_{user_id}.png"):
+                for _fn in (
+                    f"vis_edit_in_{user_id}.jpg",
+                    f"vis_edit_out_{user_id}.png",
+                ):
                     if os.path.exists(_fn):
                         os.remove(_fn)
     except Exception as e:
@@ -1536,11 +2037,14 @@ def handle_photo(message):
     user_id = message.chat.id
     user_caption = message.caption if message.caption else ""
     if not message.photo:
-        send_pretty_message(user_id, "Не удалось получить фотографию. Попробуй отправить её ещё раз.")
+        send_pretty_message(
+            user_id, "Не удалось получить фотографию. Попробуй отправить её ещё раз."
+        )
         return
 
     if not hasattr(handle_photo, "_media_group_buffer"):
         import threading
+
         handle_photo._media_group_buffer = {}
         handle_photo._media_group_timers = {}
         handle_photo._media_group_lock = threading.Lock()
@@ -1553,6 +2057,7 @@ def handle_photo(message):
         return
 
     import threading
+
     with handle_photo._media_group_lock:
         buf_list = handle_photo._media_group_buffer.setdefault(mg_id, [])
         buf_list.append((file_id, user_caption))
@@ -1589,23 +2094,46 @@ def handle_document(message):
                 file_info = bot.get_file(doc.file_id)
                 raw_bytes = download_telegram_file(file_info.file_path)
                 # Оптимизируем разрешение до 1600px (текст и формулы идеально читаются)
-                caption_q = (message.caption or "").strip() or "Внимательно прочитай текст и формулы на изображении и подробно выполни все задания или ответь на вопрос."
+                caption_q = (
+                    message.caption or ""
+                ).strip() or "Внимательно прочитай текст и формулы на изображении и подробно выполни все задания или ответь на вопрос."
                 if user_id not in user_histories:
-                    user_histories[user_id] = [{"role": "system", "content": get_system_prompt()}]
+                    user_histories[user_id] = [
+                        {"role": "system", "content": get_system_prompt()}
+                    ]
                 img_msg = build_vision_content(raw_bytes, caption_q)
-                resp = client.chat.completions.create(
-                    model=("gemini-2.5-pro" if "олимпиад" in caption_q.lower() else "gemini-2.5-flash"),
-                    messages=[{"role": "system", "content": get_system_prompt()}, {"role": "user", "content": img_msg}],
+                resp = call_ai_with_fallback(
+                    messages=[
+                        {"role": "system", "content": get_system_prompt()},
+                        {"role": "user", "content": img_msg},
+                    ],
+                    mode=("pro" if "олимпиад" in caption_q.lower() else "vision"),
                 )
+
                 used_v = getattr(getattr(resp, "usage", None), "total_tokens", 0)
-                log_usage(user_id, "image_vision", used_v, getattr(message.from_user, "username", None), getattr(message.from_user, "first_name", None))
-                ans = resp.choices.message.content
-                user_histories[user_id].append({"role": "user", "content": f"[Файл-изображение {file_name}: {caption_q}]"})
+                log_usage(
+                    user_id,
+                    "image_vision",
+                    used_v,
+                    getattr(message.from_user, "username", None),
+                    getattr(message.from_user, "first_name", None),
+                )
+                ans = resp.choices[0].message.content
+                user_histories[user_id].append(
+                    {
+                        "role": "user",
+                        "content": f"[Файл-изображение {file_name}: {caption_q}]",
+                    }
+                )
                 user_histories[user_id].append({"role": "assistant", "content": ans})
                 send_pretty_message(user_id, ans)
+
         except Exception as e:
             logger.exception("Image document failed for user %s: %s", user_id, e)
-            send_pretty_message(user_id, "⚠️ Не удалось прочитать изображение из файла. Попробуй отправить его ещё раз.")
+            send_pretty_message(
+                user_id,
+                "⚠️ Не удалось прочитать изображение из файла. Попробуй отправить его ещё раз.",
+            )
         return
 
     if ext not in [".pdf", ".docx", ".txt"]:
@@ -1680,7 +2208,9 @@ def handle_document(message):
         )
 
 
-@bot.callback_query_handler(func=lambda call: call.data in ("ask_clear_mem", "show_my_stats"))
+@bot.callback_query_handler(
+    func=lambda call: call.data in ("ask_clear_mem", "show_my_stats")
+)
 def handle_soft_menu_callbacks(call):
     try:
         bot.answer_callback_query(call.id)
@@ -1747,7 +2277,9 @@ def callback_settings(call):
         bot.send_chat_action(user_id, "typing")
         refined_answer = ask_claude(user_id, refine_prompts[call.data])
         if refined_answer:
-            send_pretty_message(user_id, refined_answer, reply_markup=build_answer_actions_kb())
+            send_pretty_message(
+                user_id, refined_answer, reply_markup=build_answer_actions_kb()
+            )
         return
 
     bot.answer_callback_query(call.id)
@@ -1759,17 +2291,19 @@ def build_answer_actions_kb(liked=False):
         types.InlineKeyboardButton(text="✂️ Короче", callback_data="refine_short"),
         types.InlineKeyboardButton(text="📖 Подробнее", callback_data="refine_detail"),
         types.InlineKeyboardButton(text="💡 Проще", callback_data="refine_simple"),
-        types.InlineKeyboardButton(text="🔄 Другой вариант", callback_data="refine_alt"),
+        types.InlineKeyboardButton(
+            text="🔄 Другой вариант", callback_data="refine_alt"
+        ),
     )
     like_btn = (
-        types.InlineKeyboardButton(text="✅ Отмечено как удачный", callback_data="good_answer_done")
+        types.InlineKeyboardButton(
+            text="✅ Отмечено как удачный", callback_data="good_answer_done"
+        )
         if liked
         else types.InlineKeyboardButton(text="👍 Удачно", callback_data="good_answer")
     )
     kb.row(like_btn)
     return kb
-
-
 
 
 @bot.message_handler(content_types=["text"])
@@ -1794,6 +2328,7 @@ def handle_text(message):
 
     bot.send_chat_action(user_id, "typing")
     import re as _re_url
+
     urls = _re_url.findall(r"https?://[^\s<>\"']+", text)
     if urls:
         page_data = fetch_url_text(urls[0])
@@ -1809,13 +2344,41 @@ def handle_text(message):
         send_pretty_message(user_id, answer, reply_markup=build_answer_actions_kb())
 
 
-print("Мультимодальный бот с генерацией картинок запущен!")
+_last_poll_heartbeat = time.time()
+
+
+def _start_polling_watchdog():
+    def _watch():
+        global _last_poll_heartbeat
+        while True:
+            time.sleep(60)
+            try:
+                bot.get_me()
+                _last_poll_heartbeat = time.time()
+            except Exception as _we:
+                logger.warning("Watchdog ping failed: %s", _we)
+            if time.time() - _last_poll_heartbeat > 180:
+                logger.error(
+                    "Polling watchdog triggered (>180s). Exiting for systemd restart..."
+                )
+                os._exit(1)
+
+    threading.Thread(target=_watch, daemon=True).start()
+
+
+print("Мультимодальный бот с генерацией картинок и авто-резервом запущен!")
+_start_polling_watchdog()
+
 while True:
     try:
-        apihelper.proxy = {"https": "socks5h://127.0.0.1:1080", "http": "socks5h://127.0.0.1:1080"}
+        _last_poll_heartbeat = time.time()
+        apihelper.proxy = {
+            "https": "socks5h://127.0.0.1:1080",
+            "http": "socks5h://127.0.0.1:1080",
+        }
         telebot.apihelper.CONNECT_TIMEOUT = 20
-        telebot.apihelper.READ_TIMEOUT = 60
-        bot.polling(none_stop=True, interval=1.0, timeout=45, long_polling_timeout=25)
+        telebot.apihelper.READ_TIMEOUT = 45
+        bot.polling(none_stop=False, interval=1.0, timeout=30, long_polling_timeout=20)
     except Exception as _pe:
         logger.warning("Polling reconnect: %s", _pe)
-        import time as _pt; _pt.sleep(0.5)
+        time.sleep(2.0)
